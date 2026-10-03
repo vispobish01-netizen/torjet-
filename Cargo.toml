@@ -1,0 +1,27 @@
+[package]
+name = "torjet"
+version = "0.5.1"
+edition = "2021"
+description = "Transparent Tor tunnel with a TUI dashboard for Linux"
+license = "MIT"
+
+[[bin]]
+name = "torjet"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+colored = "2"
+crossterm = "0.28"
+libc = "0.2"
+ratatui = "0.28"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = 3
+lto = true
+strip = true
+panic = "abort"
+codegen-units = 1
