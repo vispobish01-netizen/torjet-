@@ -1,0 +1,18 @@
+[Unit]
+Description=Torjet Transparent Tor & Split-Tunneling Daemon
+After=network-online.target systemd-resolved.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/torjet daemon --up
+ExecStopPost=/usr/local/bin/torjet recover
+KillMode=mixed
+TimeoutStopSec=15
+Restart=on-failure
+RestartSec=3
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

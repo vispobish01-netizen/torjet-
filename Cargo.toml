@@ -1,8 +1,8 @@
 [package]
 name = "torjet"
-version = "0.5.1"
+version = "1.0.0"
 edition = "2021"
-description = "Transparent Tor tunnel with a TUI dashboard for Linux"
+description = "Daemonized transparent Tor & split-tunneling engine with nftables leak protection and TUI for Linux"
 license = "MIT"
 
 [[bin]]
@@ -18,6 +18,7 @@ libc = "0.2"
 ratatui = "0.28"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+toml = "0.8"
 
 [profile.release]
 opt-level = 3

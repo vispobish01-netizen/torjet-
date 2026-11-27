@@ -1,13 +1,15 @@
-//! Spawns and supervises the actual `tor` binary, running as the
-//! unprivileged `torjet-tor` user, and streams its log output into the
-//! shared app state for the TUI / bootstrap-progress parsing.
+//! Supervises the `tor` process running as `torjet-tor`, prepares secure
+//! directory ownership, manages cgroup v2 leaf directories for split tunneling,
+//! and streams Tor log lines.
 
 use anyhow::{bail, Context, Result};
 use std::fs;
 use std::io::{BufRead, BufReader};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::Sender;
 use std::thread;
+use std::time::{Duration, Instant};
 
 use crate::paths::*;
 
@@ -15,39 +17,171 @@ pub struct TorProcess {
     pub child: Child,
 }
 
-/// Make sure the directories tor needs exist and are owned by the tor
-/// user. This has to happen on every start, not just install, since e.g.
-/// /run is often a tmpfs that's empty again after reboot.
-pub fn prepare_dirs() -> Result<()> {
-    for dir in [DATA_DIR, RUN_DIR, LOG_DIR] {
-        fs::create_dir_all(dir).with_context(|| format!("creating {dir}"))?;
-        chown(dir)?;
-    }
-    Ok(())
-}
-
-fn chown(path: &str) -> Result<()> {
+pub fn chown_tor_user(path: &str) -> Result<()> {
     let output = Command::new("chown")
         .args(["-R", &format!("{TOR_USER}:{TOR_USER}"), path])
         .output()
         .with_context(|| format!("chown {path}"))?;
     if !output.status.success() {
-        bail!("chown failed for {path}: {}", String::from_utf8_lossy(&output.stderr).trim());
+        bail!(
+            "chown failed for {path}: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
     }
     Ok(())
 }
 
-/// Stop the distro's system tor unit if present, and free up our ports —
-/// otherwise our own tor fails to bind and it's a confusing error.
-pub fn clear_conflicting_tor() {
-    // Orphans from an earlier torjet session (see TorProcess::kill) would
-    // still be holding our ports; they are ours, so reap them first.
-    kill_torjet_tor_processes();
+/// Ensures `/etc/torjet`, `/var/lib/torjet`, `/var/log/torjet`, and `/run/torjet`
+/// exist with least-privilege permissions:
+/// - `/etc/torjet`: `root:torjet-tor` (`0750`) so the sandboxed Tor user can never modify config/PT paths.
+/// - `/var/lib/torjet` & `/var/log/torjet`: `torjet-tor:torjet-tor` (`0750`).
+/// - `/run/torjet`: `root:torjet-tor` (`1775`) sticky bit so Tor writes `control_auth_cookie` without
+///   owning root's state/snapshot files, and desktop users can reach `torjet.sock` (which enforces 0660).
+pub fn prepare_dirs() -> Result<()> {
+    let (_, tor_gid) = tor_user_ids()?;
 
-    // torjet owns 9050/9040/5353/9051. A distro Tor using those ports
-    // must be stopped before we spawn the torjet instance. The old code
-    // used `systemctl --no-block`, which races our spawn and produced:
-    // "Address already in use" for all four listeners.
+    fs::create_dir_all(CONFIG_DIR).with_context(|| format!("creating {CONFIG_DIR}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(c_cfg) = std::ffi::CString::new(CONFIG_DIR) {
+            if unsafe { libc::chown(c_cfg.as_ptr(), 0, tor_gid as libc::gid_t) } != 0 {
+                return Err(std::io::Error::last_os_error())
+                    .with_context(|| format!("chown root:{TOR_USER} {CONFIG_DIR}"));
+            }
+        }
+        fs::set_permissions(CONFIG_DIR, fs::Permissions::from_mode(0o750))
+            .with_context(|| format!("chmod 0750 {CONFIG_DIR}"))?;
+    }
+
+    for dir in [DATA_DIR, LOG_DIR] {
+        fs::create_dir_all(dir).with_context(|| format!("creating {dir}"))?;
+        chown_tor_user(dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o750));
+        }
+    }
+
+    fs::create_dir_all(RUN_DIR).with_context(|| format!("creating {RUN_DIR}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let c_run = std::ffi::CString::new(RUN_DIR).context("invalid RUN_DIR path")?;
+        if unsafe { libc::chown(c_run.as_ptr(), 0, tor_gid as libc::gid_t) } != 0 {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("chown root:{TOR_USER} {RUN_DIR}"));
+        }
+        fs::set_permissions(RUN_DIR, fs::Permissions::from_mode(0o1775))
+            .with_context(|| format!("chmod 1775 {RUN_DIR}"))?;
+    }
+
+    let cookie = Path::new(COOKIE_PATH);
+    if cookie.exists() {
+        let _ = fs::remove_file(cookie);
+    }
+    Ok(())
+}
+
+/// Ensures cgroup v2 leaf directories exist so `nftables` `socket cgroupv2`
+/// rules can resolve their inodes cleanly.
+pub fn ensure_cgroup_dirs() -> bool {
+    if !Path::new("/sys/fs/cgroup/cgroup.controllers").exists() {
+        return false;
+    }
+    let ok_tunnel = fs::create_dir_all(CGROUP_TUNNEL_DIR).is_ok();
+    let ok_bypass = fs::create_dir_all(CGROUP_BYPASS_DIR).is_ok();
+    ok_tunnel && ok_bypass
+}
+
+pub fn move_pid_to_cgroup(pid: u32, cgroup_dir: &str) -> Result<()> {
+    if !ensure_cgroup_dirs() {
+        bail!("cgroup v2 unified hierarchy is unavailable at {CGROUP_ROOT}");
+    }
+    let procs = Path::new(cgroup_dir).join("cgroup.procs");
+    fs::write(&procs, format!("{pid}\n"))
+        .with_context(|| format!("assigning pid {pid} to {}", procs.display()))?;
+    Ok(())
+}
+
+fn read_pid_uid(pid: u32) -> Result<u32> {
+    let status = fs::read_to_string(format!("/proc/{pid}/status"))
+        .with_context(|| format!("reading /proc/{pid}/status"))?;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("Uid:") {
+            if let Some(uid) = rest.split_whitespace().next().and_then(|s| s.parse().ok()) {
+                return Ok(uid);
+            }
+        }
+    }
+    bail!("could not parse Uid of pid {pid}");
+}
+
+/// Verifies via `/proc/<pid>/status` that `pid` is owned by `expected_uid` (or `expected_uid == 0`).
+pub fn verify_pid_owner(pid: u32, expected_uid: u32) -> Result<()> {
+    if expected_uid == 0 {
+        return Ok(());
+    }
+    let real_uid = read_pid_uid(pid)?;
+    if real_uid == expected_uid {
+        return Ok(());
+    }
+    bail!("permission denied: pid {pid} belongs to uid {real_uid}, not {expected_uid}");
+}
+
+/// Lists active PIDs inside Torjet's `tunnel` and `bypass` cgroup v2 leaves.
+pub fn list_cgroup_apps() -> Vec<crate::ipc::AppCgroupProc> {
+    use crate::ipc::{AppCgroupMode, AppCgroupProc};
+
+    let mut out = Vec::new();
+    for (dir, mode) in [
+        (CGROUP_TUNNEL_DIR, AppCgroupMode::Tunnel),
+        (CGROUP_BYPASS_DIR, AppCgroupMode::Bypass),
+    ] {
+        let Ok(procs) = fs::read_to_string(Path::new(dir).join("cgroup.procs")) else {
+            continue;
+        };
+        for tok in procs.lines() {
+            let Ok(pid) = tok.trim().parse::<u32>() else {
+                continue;
+            };
+            let name = fs::read_to_string(format!("/proc/{pid}/comm"))
+                .map(|s| s.trim().to_string())
+                .unwrap_or_else(|_| "unknown".into());
+            let cmdline = fs::read(format!("/proc/{pid}/cmdline"))
+                .map(|bytes| {
+                    let s = bytes
+                        .split(|&b| b == 0)
+                        .filter(|p| !p.is_empty())
+                        .map(|p| String::from_utf8_lossy(p).into_owned())
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    if s.is_empty() {
+                        name.clone()
+                    } else {
+                        s
+                    }
+                })
+                .unwrap_or_else(|_| name.clone());
+            let uid = read_pid_uid(pid).unwrap_or(u32::MAX);
+            out.push(AppCgroupProc {
+                pid,
+                mode,
+                name,
+                cmdline,
+                uid,
+            });
+        }
+    }
+    out
+}
+
+/// Stops any distro system `tor` unit and reaps orphaned `torjet-tor` processes
+/// so ports 9050/9040/5353/9051 are clean before starting Tor.
+pub fn clear_conflicting_tor() {
+    kill_torjet_tor_processes_graceful();
+
     for unit in ["tor", "tor@default"] {
         let _ = Command::new("systemctl")
             .args(["stop", unit])
@@ -56,8 +190,6 @@ pub fn clear_conflicting_tor() {
             .status();
     }
 
-    // Give systemd/process teardown a short, bounded window. Never sleep
-    // indefinitely and never kill an unrelated process.
     for _ in 0..30 {
         if !listener_port_busy(SOCKS_PORT)
             && !listener_port_busy(TRANS_PORT)
@@ -66,19 +198,10 @@ pub fn clear_conflicting_tor() {
         {
             return;
         }
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        thread::sleep(Duration::from_millis(100));
     }
 }
 
-/// Checks BOTH TCP and UDP. This used to be TCP-only (`ss -ltn`), which
-/// silently missed DNS_PORT: Tor's DNSPort listens on UDP as well as
-/// TCP (dns.rs forwards DNS queries to it over UDP), so a leftover/
-/// zombie tor process still holding the UDP side of DNS_PORT (e.g. from
-/// a prior crashed session) was invisible to this check. That let
-/// clear_conflicting_tor() return early thinking every port was free,
-/// spawn() would launch a new tor, and its DNSPort UDP bind would fail
-/// or collide with no obvious error surfaced anywhere — the tunnel
-/// looked "active" while DNS quietly never worked.
 fn listener_port_busy(port: u16) -> bool {
     tcp_port_busy(port) || udp_port_busy(port)
 }
@@ -100,48 +223,70 @@ fn udp_port_busy(port: u16) -> bool {
 }
 
 pub fn tor_user_ids() -> Result<(u32, u32)> {
-    let out_u = Command::new("id").args(["-u", TOR_USER]).output().context("looking up tor user uid")?;
-    if !out_u.status.success() {
-        bail!("user `{TOR_USER}` does not exist — run the installer first");
+    let c_name = std::ffi::CString::new(TOR_USER).context("invalid TOR_USER")?;
+    let pwd = unsafe { libc::getpwnam(c_name.as_ptr()) };
+    if !pwd.is_null() {
+        return unsafe { Ok(((*pwd).pw_uid, (*pwd).pw_gid)) };
     }
-    let uid: u32 = String::from_utf8_lossy(&out_u.stdout).trim().parse().context("parsing tor user uid")?;
-
-    let out_g = Command::new("id").args(["-g", TOR_USER]).output().context("looking up tor user gid")?;
-    let gid: u32 = String::from_utf8_lossy(&out_g.stdout).trim().parse().unwrap_or(uid);
-    Ok((uid, gid))
+    bail!("user `{TOR_USER}` does not exist — run the installer first");
 }
 
-/// Spawn `tor` as the torjet-tor user directly (or via sudo fallback), with stdout piped so
-/// we can read its log lines live. A background thread forwards each
-/// line to `tx` as it arrives.
-pub fn spawn(log_tx: Sender<String>) -> Result<TorProcess> {
+pub fn ipc_group_id() -> Option<u32> {
+    for name in [IPC_GROUP, TOR_USER] {
+        if let Ok(c_name) = std::ffi::CString::new(name) {
+            let grp = unsafe { libc::getgrnam(c_name.as_ptr()) };
+            if !grp.is_null() {
+                return Some(unsafe { (*grp).gr_gid });
+            }
+        }
+    }
+    None
+}
+
+/// Drops `groups`, `gid`, and `uid` inside `pre_exec` while still root so the
+/// child runs with exact least-privilege credentials.
+pub fn drop_privileges_cmd(cmd: &mut Command, uid: u32, gid: u32) {
+    use std::os::unix::process::CommandExt;
+    unsafe {
+        cmd.pre_exec(move || {
+            let g = gid as libc::gid_t;
+            let u = uid as libc::uid_t;
+            if libc::setgroups(1, &g) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::setgid(g) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::setuid(u) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
+pub fn spawn_with_torrc(log_tx: Sender<String>, torrc_path: &str) -> Result<TorProcess> {
     prepare_dirs()?;
     clear_conflicting_tor();
 
     let tor_bin = find_tor_bin();
-    if !std::path::Path::new(tor_bin).exists() {
+    if !Path::new(tor_bin).exists() {
         bail!("{tor_bin} not found — was tor installed correctly?");
     }
 
+    crate::torrc::verify_torrc_file(torrc_path)?;
+
+    let tor_args = ["-f", torrc_path, "--Log", "notice stdout"];
     let mut cmd;
     if unsafe { libc::geteuid() } == 0 {
-        use std::os::unix::process::CommandExt;
         let (uid, gid) = tor_user_ids()?;
         cmd = Command::new(tor_bin);
-        cmd.args(["-f", TORRC_PATH, "--Log", "notice stdout"]);
-        cmd.uid(uid);
-        cmd.gid(gid);
+        cmd.args(tor_args);
+        drop_privileges_cmd(&mut cmd, uid, gid);
     } else {
         cmd = Command::new("sudo");
-        cmd.args([
-            "-u",
-            TOR_USER,
-            tor_bin,
-            "-f",
-            TORRC_PATH,
-            "--Log",
-            "notice stdout",
-        ]);
+        cmd.args(["-u", TOR_USER, tor_bin]);
+        cmd.args(tor_args);
     }
 
     let mut child = cmd
@@ -174,9 +319,45 @@ pub fn spawn(log_tx: Sender<String>) -> Result<TorProcess> {
     Ok(TorProcess { child })
 }
 
-/// Kill every process owned by the dedicated `torjet-tor` user (tor itself
-/// and its lyrebird transport). That user exists only for this purpose, so
-/// this can never hit anything that isn't ours. Best-effort.
+/// Gracefully asks `torjet-tor` processes to exit via `SIGINT`/`SIGTERM` so Tor
+/// persists its guard/consensus state, then escalates to `SIGKILL` after 2s.
+pub fn kill_torjet_tor_processes_graceful() {
+    let any_alive = Command::new("pgrep")
+        .args(["-u", TOR_USER])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !any_alive {
+        return;
+    }
+
+    let _ = Command::new("pkill")
+        .args(["-INT", "-u", TOR_USER])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(2200) {
+        let still_alive = Command::new("pgrep")
+            .args(["-u", TOR_USER])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !still_alive {
+            return;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+
+    kill_torjet_tor_processes();
+}
+
+/// Force-kills every process owned by `torjet-tor`.
 pub fn kill_torjet_tor_processes() {
     let _ = Command::new("pkill")
         .args(["-KILL", "-u", TOR_USER])
@@ -186,16 +367,15 @@ pub fn kill_torjet_tor_processes() {
 }
 
 impl TorProcess {
-    /// BUG FIX: `self.child` is the `sudo` wrapper, not tor. `Child::kill()`
-    /// sends SIGKILL, which sudo cannot forward to its command, so killing
-    /// sudo left tor running as an orphan (verified: the command is
-    /// reparented to init and keeps running). Stopping from the TUI or
-    /// quitting therefore left a live tor holding 9050/9040/5353/9051, and
-    /// the next start hit "Address already in use" — a plausible source of
-    /// the stale-ControlPort / bad-cookie errors seen before. Kill tor via
-    /// its dedicated uid first, then reap the wrapper.
     pub fn kill(&mut self) {
-        kill_torjet_tor_processes();
+        // Send SIGINT to direct child first if running as root so Tor flushes state.
+        let pid = self.child.id() as libc::pid_t;
+        if pid > 0 {
+            unsafe {
+                libc::kill(pid, libc::SIGINT);
+            }
+        }
+        kill_torjet_tor_processes_graceful();
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -212,9 +392,6 @@ pub fn parse_bootstrap(line: &str) -> Option<(u8, String)> {
     let pct_str: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
     let pct: u8 = pct_str.parse().ok()?;
     let mut after_pct = rest[pct_str.len()..].trim_start_matches('%').trim();
-    // A real line looks like "45% (loading_descriptors): message" — strip
-    // the parenthetical tag first, or it ends up prepended to every
-    // bootstrap message shown in the UI instead of the actual text.
     if after_pct.starts_with('(') {
         if let Some(close) = after_pct.find(')') {
             after_pct = after_pct[close + 1..].trim_start();
@@ -222,19 +399,6 @@ pub fn parse_bootstrap(line: &str) -> Option<(u8, String)> {
     }
     let message = after_pct.trim_start_matches(':').trim().to_string();
     Some((pct, message))
-}
-
-/// Best-effort extraction of "new bridge descriptor" / "Bridge '<nick>'"
-/// lines, just for surfacing bridge nicknames in the log without full
-/// control-port parsing.
-#[allow(dead_code)]
-pub fn parse_bridge_nick(line: &str) -> Option<String> {
-    if let Some(idx) = line.find("Bridge '") {
-        let rest = &line[idx + "Bridge '".len()..];
-        let nick: String = rest.chars().take_while(|c| *c != '\'').collect();
-        return Some(nick);
-    }
-    None
 }
 
 #[cfg(test)]
@@ -268,12 +432,5 @@ mod tests {
     #[test]
     fn test_parse_bootstrap_none() {
         assert_eq!(parse_bootstrap("Tor 0.4.8.10 opening log file"), None);
-    }
-
-    #[test]
-    fn test_parse_bridge_nick() {
-        let line = "Learned new bridge descriptor for Bridge 'my_fast_bridge' at 1.2.3.4:443";
-        assert_eq!(parse_bridge_nick(line), Some("my_fast_bridge".into()));
-        assert_eq!(parse_bridge_nick("No bridge here"), None);
     }
 }
