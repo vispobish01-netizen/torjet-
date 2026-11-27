@@ -29,6 +29,17 @@ impl BridgeLine {
 /// Deterministic generation of `/run/torjet/torrc` from `TorjetConfig` plus
 /// optional `/etc/torjet/torrc.custom` user overrides.
 pub fn render_torrc(cfg: &TorjetConfig, custom_extra: Option<&str>) -> String {
+    render_torrc_with(cfg, custom_extra, find_transport_bin)
+}
+
+fn render_torrc_with<'a, F>(
+    cfg: &TorjetConfig,
+    custom_extra: Option<&str>,
+    lookup_transport: F,
+) -> String
+where
+    F: Fn(&str) -> Option<&'a str>,
+{
     let mut out = String::with_capacity(2048);
     out.push_str("# Generated deterministically by torjet from /etc/torjet/config.toml\n");
     out.push_str("# Do not edit directly — edit /etc/torjet/config.toml or /etc/torjet/torrc.custom.\n\n");
@@ -90,7 +101,7 @@ pub fn render_torrc(cfg: &TorjetConfig, custom_extra: Option<&str>) -> String {
             }
         }
         for t in &needed_transports {
-            if let Some(bin) = find_transport_bin(t) {
+            if let Some(bin) = lookup_transport(t) {
                 out.push_str(&format!("ClientTransportPlugin {t} exec {bin}\n"));
             } else {
                 out.push_str(&format!("# Warning: missing ClientTransportPlugin binary for {t}\n"));
@@ -684,14 +695,19 @@ mod tests {
             enabled: true,
             label: "".into(),
         });
-        let rc = render_torrc(&cfg, Some("LearnCircuitBuildTimeout 0"));
+        let rc = render_torrc_with(&cfg, Some("LearnCircuitBuildTimeout 0"), |t| {
+            (t == "obfs4").then_some("/usr/bin/lyrebird")
+        });
         assert!(rc.contains("Socks5Proxy 127.0.0.1:10808"));
         assert!(rc.contains("UseBridges 1"));
-        assert!(rc.contains("ClientTransportPlugin obfs4 exec"));
+        assert!(rc.contains("ClientTransportPlugin obfs4 exec /usr/bin/lyrebird"));
         assert!(!rc.contains("ClientTransportPlugin snowflake"));
         assert!(rc.contains("ExitNodes {DE},{NL}"));
         assert!(rc.contains("StrictNodes 1"));
         assert!(rc.contains("LearnCircuitBuildTimeout 0"));
+
+        let rc_missing = render_torrc_with(&cfg, None, |_| None);
+        assert!(rc_missing.contains("# Warning: missing ClientTransportPlugin binary for obfs4"));
     }
 
     #[test]
