@@ -1057,7 +1057,7 @@ fn draw_apps_tab(f: &mut Frame, app: &mut UiApp, area: Rect) {
 
     if procs.is_empty() {
         items.push(ListItem::new(Span::styled(
-            "No isolated processes in torjet_tunnel / torjet_bypass cgroups right now.",
+            "No isolated processes in torjet-tunnel / torjet-bypass cgroups right now.",
             Style::default().fg(t.dim),
         )));
         items.push(ListItem::new(Span::styled(
