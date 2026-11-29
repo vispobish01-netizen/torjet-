@@ -629,7 +629,7 @@ pub struct MoatBridges {
     pub bridge_strings: Vec<String>,
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub struct FetchedBridge {
     pub transport: String,
     pub source: String,

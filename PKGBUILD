@@ -1,6 +1,6 @@
 # Maintainer: vispobish <vispobish01@gmail.com>
 pkgname=torjet
-pkgver=1.0.1
+pkgver=1.0.2
 pkgrel=1
 pkgdesc="Daemonized transparent Tor & split-tunneling engine with nftables leak protection and TUI for Linux"
 arch=('x86_64' 'aarch64')

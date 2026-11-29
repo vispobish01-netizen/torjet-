@@ -26,7 +26,7 @@ const MAX_QUERY_LOG: usize = 120;
 /// Sane default upstream timeout for Tor DNSPort resolution.
 pub const UPSTREAM_DNS_TIMEOUT: Duration = Duration::from_secs(10);
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DnsQueryEntry {
     pub age_secs: u64,
     pub qname: String,

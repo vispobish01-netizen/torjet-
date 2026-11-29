@@ -1199,6 +1199,11 @@ impl DaemonCore {
 
         let core = self.clone();
         thread::spawn(move || {
+            #[cfg(unix)]
+            let listener_fd = {
+                use std::os::fd::AsRawFd;
+                listener.as_raw_fd()
+            };
             while !core.shutdown.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, _)) => {
@@ -1206,7 +1211,17 @@ impl DaemonCore {
                         thread::spawn(move || c.handle_ipc_client(stream));
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(50));
+                        #[cfg(unix)]
+                        {
+                            let mut pfd = libc::pollfd {
+                                fd: listener_fd,
+                                events: libc::POLLIN,
+                                revents: 0,
+                            };
+                            let _ = unsafe { libc::poll(&mut pfd, 1, 250) };
+                        }
+                        #[cfg(not(unix))]
+                        thread::sleep(Duration::from_millis(250));
                     }
                     Err(_) => {
                         thread::sleep(Duration::from_millis(100));

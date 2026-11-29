@@ -1,6 +1,6 @@
 <div align="center">
 
-# TORJET `v1.0.1`
+# TORJET `v1.0.2`
 
 **Daemonized zero-leak transparent Tor router, kernel `cgroup v2` split-tunneler, caching DNS forwarder & real-time TUI control plane for Linux.**
 

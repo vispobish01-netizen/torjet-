@@ -35,7 +35,7 @@ pub enum TunnelState {
     Failed(String),
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BridgeStatus {
     pub line: String,
     pub transport: String,
@@ -107,7 +107,7 @@ pub enum IpcResponse {
     Error(String),
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct DaemonSnapshot {
     pub tor_state: TorState,
     pub tunnel_state: TunnelState,

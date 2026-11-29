@@ -15,7 +15,7 @@ use crate::paths::{
     TORRC_PATH, TOR_USER, TRANS_PORT,
 };
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Check {
     pub name: String,
     pub passed: bool,
