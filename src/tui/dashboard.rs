@@ -79,6 +79,9 @@ pub(super) fn draw(f: &mut Frame, app: &mut UiApp) {
     if app.profile_ui.show_popup {
         popups::draw_profile_popup(f, app);
     }
+    if app.torrc_ui.show_popup {
+        popups::draw_torrc_popup(f, app);
+    }
     if app.show_help_popup {
         popups::draw_help_popup(f, app);
     }
@@ -1271,8 +1274,20 @@ mod tests {
         let help_screen = render_buffer_text(&mut term, &mut app);
         assert!(help_screen.contains("Keybindings"));
 
+        app.show_help_popup = false;
+        app.torrc_ui.show_popup = true;
+        app.torrc_ui.lines = vec!["NumEntryGuards 2".into()];
+        let torrc_screen = render_buffer_text(&mut term, &mut app);
+        assert!(torrc_screen.contains("ADVANCED USERS ONLY"));
+        assert!(torrc_screen.contains("NumEntryGuards 2"));
+
         let mut small_term = Terminal::new(TestBackend::new(72, 22)).unwrap();
         let small_screen = render_buffer_text(&mut small_term, &mut app);
-        assert!(small_screen.contains("Torjet"));
+        assert!(small_screen.contains("TORJET"));
+        assert!(small_screen.contains("ADVANCED USERS ONLY"));
+
+        let mut tiny_term = Terminal::new(TestBackend::new(60, 16)).unwrap();
+        let tiny_screen = render_buffer_text(&mut tiny_term, &mut app);
+        assert!(tiny_screen.contains("Terminal too small"));
     }
 }

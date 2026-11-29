@@ -7,7 +7,10 @@ mod popups;
 mod state;
 mod theme;
 
+use std::fs::{File, OpenOptions};
 use std::io::stdout;
+#[cfg(unix)]
+use std::os::fd::{AsRawFd, RawFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::channel;
 use std::sync::Arc;
@@ -54,7 +57,45 @@ fn install_signal_handlers() {
             libc::SIGHUP,
             handle_termination_signal as *const () as libc::sighandler_t,
         );
+        #[cfg(target_os = "linux")]
+        libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGHUP);
     }
+}
+
+#[cfg(unix)]
+fn fd_hung_up(fd: RawFd) -> bool {
+    let mut pfd = libc::pollfd {
+        fd,
+        events: 0,
+        revents: 0,
+    };
+    loop {
+        let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return true;
+        }
+        return (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0;
+    }
+}
+
+#[cfg(unix)]
+fn terminal_disconnected(tty_probe: Option<&File>) -> bool {
+    if fd_hung_up(libc::STDIN_FILENO) || fd_hung_up(libc::STDOUT_FILENO) {
+        return true;
+    }
+    match tty_probe {
+        Some(file) => fd_hung_up(file.as_raw_fd()),
+        None => unsafe { libc::isatty(libc::STDIN_FILENO) != 1 },
+    }
+}
+
+#[cfg(not(unix))]
+fn terminal_disconnected(_tty_probe: Option<&File>) -> bool {
+    false
 }
 
 struct TerminalGuard;
@@ -139,14 +180,14 @@ pub fn run(profile: Option<String>) -> Result<()> {
     let res = run_loop(&mut terminal, &backend, attached_remote);
 
     drop(_guard);
-    disable_raw_mode()?;
-    execute!(
+    let _ = disable_raw_mode();
+    let _ = execute!(
         terminal.backend_mut(),
         DisableMouseCapture,
         DisableBracketedPaste,
         LeaveAlternateScreen
-    )?;
-    terminal.show_cursor()?;
+    );
+    let _ = terminal.show_cursor();
 
     if let Backend::Local(core) = backend {
         core.cleanup();
@@ -219,8 +260,9 @@ fn run_loop(
     let mut last_pulse_draw = Instant::now();
     let mut last_theme_check = Instant::now();
     let mut force_teardown_on_exit = false;
+    let tty_probe: Option<File> = OpenOptions::new().read(true).open("/dev/tty").ok();
 
-    while !SHUTDOWN_REQUESTED.load(Ordering::Relaxed) {
+    while !SHUTDOWN_REQUESTED.load(Ordering::Relaxed) && !terminal_disconnected(tty_probe.as_ref()) {
         if matches!(
             app.config.general.theme.as_str(),
             "auto" | "custom" | "omarchy" | "pywal" | "wallust"
@@ -240,17 +282,6 @@ fn run_loop(
         }
 
         while let Ok((snap, cfg_opt)) = snap_rx.try_recv() {
-            if snap.moat_items.len() != app.bridge_ui.moat_selected.len() {
-                app.bridge_ui.moat_selected = snap
-                    .moat_items
-                    .iter()
-                    .map(|b| {
-                        !b.transport.eq_ignore_ascii_case("snowflake")
-                            || crate::paths::find_transport_bin("snowflake").is_some()
-                    })
-                    .collect();
-            }
-            app.snapshot = snap;
             if let Some(cfg) = cfg_opt {
                 if !app.bridge_ui.show_popup && !app.settings_ui.show_popup {
                     let theme_changed = cfg.general.theme != app.config.general.theme;
@@ -260,6 +291,14 @@ fn run_loop(
                     }
                 }
             }
+            if snap.moat_epoch != app.bridge_ui.last_moat_epoch
+                || snap.moat_items.len() != app.bridge_ui.moat_selected.len()
+            {
+                app.bridge_ui.last_moat_epoch = snap.moat_epoch;
+                app.bridge_ui.moat_selected =
+                    state::compute_default_moat_selection(&app.config, &snap.moat_items);
+            }
+            app.snapshot = snap;
             if app.bridge_ui.auto_best_pending
                 && !app.snapshot.moat_testing
                 && app.snapshot.moat_latencies.len() == app.snapshot.moat_items.len()
@@ -268,6 +307,10 @@ fn run_loop(
                 input::finish_auto_best_bridges(&mut app, backend);
             }
             needs_redraw = true;
+        }
+
+        if terminal_disconnected(tty_probe.as_ref()) {
+            break;
         }
 
         if event::poll(Duration::from_millis(120))? {
@@ -288,6 +331,45 @@ fn run_loop(
                     needs_redraw = true;
                     match input::handle_key(key, &mut app, backend, term_rect) {
                         InputAction::Continue => {}
+                        InputAction::OpenTorrcEditor => {
+                            let _ = disable_raw_mode();
+                            let _ = execute!(
+                                terminal.backend_mut(),
+                                DisableMouseCapture,
+                                DisableBracketedPaste,
+                                LeaveAlternateScreen
+                            );
+                            let _ = terminal.show_cursor();
+
+                            let res = crate::cli_cmds::torrc_edit_with(
+                                &app.config,
+                                true,
+                                false,
+                                |candidate, force| match backend.send(IpcRequest::SaveCustomTorrc {
+                                    content: candidate,
+                                    force,
+                                    restart_tor: true,
+                                })? {
+                                    IpcResponse::Ok { message } => Ok(message),
+                                    IpcResponse::Error(e) => anyhow::bail!("{e}"),
+                                    _ => Ok("updated custom torrc".into()),
+                                },
+                            );
+
+                            let _ = enable_raw_mode();
+                            let _ = execute!(
+                                terminal.backend_mut(),
+                                EnterAlternateScreen,
+                                EnableBracketedPaste,
+                                EnableMouseCapture
+                            );
+                            let _ = terminal.clear();
+                            input::refresh_torrc_info(&mut app, backend);
+                            app.torrc_ui.status_msg = Some(match res {
+                                Ok(()) => "✓ Returned from $EDITOR & synced torrc.custom".into(),
+                                Err(e) => format!("✗ Editor aborted: {e:#}"),
+                            });
+                        }
                         InputAction::Quit => break,
                         InputAction::ForceTeardownQuit => {
                             force_teardown_on_exit = true;
@@ -308,4 +390,22 @@ fn run_loop(
     }
 
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_fd_hung_up_detects_closed_peer() {
+        let mut fds = [0i32; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let read_fd = fds[0];
+        let write_fd = fds[1];
+
+        assert!(!fd_hung_up(read_fd));
+        unsafe { libc::close(write_fd) };
+        assert!(fd_hung_up(read_fd));
+        unsafe { libc::close(read_fd) };
+    }
 }

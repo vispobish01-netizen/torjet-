@@ -77,6 +77,7 @@ pub struct DaemonState {
     pub moat_error: Option<String>,
     pub moat_testing: bool,
     pub moat_latencies: Vec<Option<Result<u64, String>>>,
+    pub moat_epoch: u64,
     pub last_identity_request: Option<Instant>,
     pub verify_epoch: u64,
     pub direct_ip_epoch: u64,
@@ -125,6 +126,7 @@ impl DaemonState {
             moat_error: None,
             moat_testing: false,
             moat_latencies: Vec::new(),
+            moat_epoch: 0,
             last_identity_request: None,
             verify_epoch: 0,
             direct_ip_epoch: 0,
@@ -237,6 +239,7 @@ impl DaemonState {
             moat_error: self.moat_error.clone(),
             moat_testing: self.moat_testing,
             moat_latencies: self.moat_latencies.clone(),
+            moat_epoch: self.moat_epoch,
             logs: self.logs.iter().cloned().collect(),
             last_identity_age_secs: self.last_identity_request.map(|t| t.elapsed().as_secs()),
             active_profile: self.config.general.profile.clone(),
@@ -969,10 +972,14 @@ impl DaemonCore {
             let mut st = core.state.lock().unwrap();
             st.moat_loading = false;
             match res {
-                Ok(items) => {
+                Ok(mut items) => {
+                    // Put bridges the user doesn't already have at the top (`[NEW]` first).
+                    let cfg_snap = st.config.clone();
+                    items.sort_by_key(|b| torrc::is_bridge_in_config(&cfg_snap, &b.raw));
                     let len = items.len();
                     st.moat_items = items;
                     st.moat_latencies = vec![None; len];
+                    st.moat_epoch = st.moat_epoch.wrapping_add(1);
                     st.moat_error = None;
                 }
                 Err(e) => {
@@ -1399,6 +1406,63 @@ impl DaemonCore {
                 self.spawn_bridge_probe();
                 IpcResponse::Ok {
                     message: "bridge added".into(),
+                }
+            }
+            IpcRequest::GetTorrc => {
+                let cfg = self.state.lock().unwrap().config.clone();
+                let custom = torrc::read_custom_torrc();
+                let warnings = torrc::check_custom_torrc_conflicts(&custom);
+                let rendered = torrc::render_torrc(
+                    &cfg,
+                    if custom.trim().is_empty() {
+                        None
+                    } else {
+                        Some(custom.as_str())
+                    },
+                );
+                IpcResponse::Torrc(Box::new(crate::ipc::TorrcInfo {
+                    custom,
+                    rendered,
+                    can_edit: client_uid == 0,
+                    warnings,
+                }))
+            }
+            IpcRequest::SaveCustomTorrc {
+                content,
+                force,
+                restart_tor,
+            } => {
+                if client_uid != 0 {
+                    return IpcResponse::Error(
+                        "root privileges required to edit torrc.custom (use `sudo torjet` or `sudo torjet torrc edit`)"
+                            .into(),
+                    );
+                }
+                let cfg = self.state.lock().unwrap().config.clone();
+                match torrc::validate_and_save_custom_torrc(&cfg, &content, force) {
+                    Ok(warnings) => {
+                        {
+                            let mut st = self.state.lock().unwrap();
+                            st.push_log(
+                                "torjet: updated /etc/torjet/torrc.custom (advanced overrides)"
+                                    .into(),
+                            );
+                            for w in &warnings {
+                                st.push_log(format!("torjet: [warn] torrc.custom: {w}"));
+                            }
+                        }
+                        if restart_tor {
+                            let core = self.clone();
+                            thread::spawn(move || core.restart_tor_preserving_tunnel());
+                        }
+                        let msg = if warnings.is_empty() {
+                            "saved & verified torrc.custom".into()
+                        } else {
+                            format!("saved torrc.custom with {} warning(s)", warnings.len())
+                        };
+                        IpcResponse::Ok { message: msg }
+                    }
+                    Err(e) => IpcResponse::Error(format!("{e:#}")),
                 }
             }
             IpcRequest::RunAudit => {

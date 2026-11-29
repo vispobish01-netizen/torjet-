@@ -79,6 +79,8 @@ pub enum IpcRequest {
     SetProfile { profile: String },
     SetExitNodes { countries: Vec<String>, strict: bool },
     AddBridge { raw: String },
+    GetTorrc,
+    SaveCustomTorrc { content: String, force: bool, restart_tor: bool },
     RunAudit,
     CheckIp,
     FetchMoat,
@@ -88,11 +90,20 @@ pub enum IpcRequest {
     Shutdown,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TorrcInfo {
+    pub custom: String,
+    pub rendered: String,
+    pub can_edit: bool,
+    pub warnings: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum IpcResponse {
     Ok { message: String },
     State(Box<DaemonSnapshot>),
     Config(Box<TorjetConfig>),
+    Torrc(Box<TorrcInfo>),
     Error(String),
 }
 
@@ -127,6 +138,8 @@ pub struct DaemonSnapshot {
     pub moat_error: Option<String>,
     pub moat_testing: bool,
     pub moat_latencies: Vec<Option<Result<u64, String>>>,
+    #[serde(default)]
+    pub moat_epoch: u64,
     pub logs: Vec<String>,
     pub last_identity_age_secs: Option<u64>,
     pub active_profile: String,
@@ -230,5 +243,13 @@ mod tests {
         let s_json = serde_json::to_string(&IpcResponse::State(Box::new(snap))).unwrap();
         let s_dec: IpcResponse = serde_json::from_str(&s_json).unwrap();
         assert!(matches!(s_dec, IpcResponse::State(_)));
+
+        let tr = IpcRequest::SaveCustomTorrc {
+            content: "NumEntryGuards 2\n".into(),
+            force: false,
+            restart_tor: true,
+        };
+        let t_dec: IpcRequest = serde_json::from_str(&serde_json::to_string(&tr).unwrap()).unwrap();
+        assert!(matches!(t_dec, IpcRequest::SaveCustomTorrc { .. }));
     }
 }

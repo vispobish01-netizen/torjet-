@@ -5,7 +5,7 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::paths::{CONFIG_DIR, CONFIG_TOML_PATH, TORRC_PATH};
 
@@ -186,9 +186,6 @@ impl TorjetConfig {
     }
 
     pub fn save_to(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
-        }
         let mut copy = self.clone();
         copy.normalize();
         let body = format!(
@@ -196,31 +193,7 @@ impl TorjetConfig {
              # Edit via `torjet config edit` or TUI, or manually and run `torjet config verify`.\n\n{}",
             toml::to_string_pretty(&copy).context("serializing config.toml")?
         );
-
-        let tmp = path.with_extension("toml.tmp");
-        fs::write(&tmp, &body).with_context(|| format!("writing {}", tmp.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o640));
-            if unsafe { libc::geteuid() } == 0 {
-                if let Ok((_, gid)) = crate::process::tor_user_ids() {
-                    if let Ok(c_path) = std::ffi::CString::new(tmp.to_string_lossy().as_bytes()) {
-                        unsafe { libc::chown(c_path.as_ptr(), 0, gid as libc::gid_t) };
-                    }
-                }
-                if path == Path::new(CONFIG_TOML_PATH) {
-                    if let Ok((_, gid)) = crate::process::tor_user_ids() {
-                        if let Ok(c_dir) = std::ffi::CString::new(CONFIG_DIR) {
-                            unsafe { libc::chown(c_dir.as_ptr(), 0, gid as libc::gid_t) };
-                        }
-                        let _ = fs::set_permissions(CONFIG_DIR, fs::Permissions::from_mode(0o750));
-                    }
-                }
-            }
-        }
-        fs::rename(&tmp, path).with_context(|| format!("renaming to {}", path.display()))?;
-        Ok(())
+        write_atomic_etc_file(path, &body)
     }
 
     pub fn normalize(&mut self) {
@@ -361,6 +334,38 @@ impl TorjetConfig {
         cfg.normalize();
         cfg
     }
+}
+
+/// Atomically writes a configuration file under `/etc/torjet` with `root:torjet-tor`
+/// (`0640`) permissions so the unprivileged Tor user can read configs cleanly.
+pub(crate) fn write_atomic_etc_file(path: &Path, body: &str) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    }
+    let tmp = PathBuf::from(format!("{}.tmp", path.display()));
+    fs::write(&tmp, body).with_context(|| format!("writing {}", tmp.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o640));
+        if unsafe { libc::geteuid() } == 0 {
+            if let Ok((_, gid)) = crate::process::tor_user_ids() {
+                if let Ok(c_path) = std::ffi::CString::new(tmp.to_string_lossy().as_bytes()) {
+                    unsafe { libc::chown(c_path.as_ptr(), 0, gid as libc::gid_t) };
+                }
+            }
+            if path.parent() == Some(Path::new(CONFIG_DIR)) {
+                if let Ok((_, gid)) = crate::process::tor_user_ids() {
+                    if let Ok(c_dir) = std::ffi::CString::new(CONFIG_DIR) {
+                        unsafe { libc::chown(c_dir.as_ptr(), 0, gid as libc::gid_t) };
+                    }
+                    let _ = fs::set_permissions(CONFIG_DIR, fs::Permissions::from_mode(0o750));
+                }
+            }
+        }
+    }
+    fs::rename(&tmp, path).with_context(|| format!("renaming to {}", path.display()))?;
+    Ok(())
 }
 
 pub fn normalize_bridge_raw(raw: &str) -> String {

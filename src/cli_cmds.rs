@@ -736,7 +736,11 @@ pub fn fetch_bridges(
     let mut cfg = TorjetConfig::load_or_init()?;
     println!(
         "{}",
-        format!("Fetching Moat circumvention defaults from:\n  {}", torrc::DEFAULTS_URL).cyan()
+        format!(
+            "Fetching dynamic & builtin bridges from bridges.torproject.org...\n  {} (+ defaults/builtin)",
+            torrc::SETTINGS_URL
+        )
+        .cyan()
     );
     let mut fetched = torrc::fetch_moat_defaults_with_proxy(if cfg.tor.upstream_proxy.trim().is_empty() {
         None
@@ -752,7 +756,19 @@ pub fn fetch_bridges(
         println!("{}", "No matching bridges returned.".yellow());
         return Ok(());
     }
-    println!("{}", format!("✓ Received {} bridge(s).\n", fetched.len()).green());
+    fetched.sort_by_key(|b| torrc::is_bridge_in_config(&cfg, &b.raw));
+    let new_count = fetched
+        .iter()
+        .filter(|b| !torrc::is_bridge_in_config(&cfg, &b.raw))
+        .count();
+    println!(
+        "{}",
+        format!(
+            "✓ Received {} bridge(s) ({new_count} new vs already configured).\n",
+            fetched.len()
+        )
+        .green()
+    );
 
     let pretested = if test_reachability {
         println!("{}", "Testing reachability...".cyan());
@@ -773,9 +789,27 @@ pub fn fetch_bridges(
         });
         for (idx, res) in &tested {
             let b = &fetched[*idx];
+            let tag = if torrc::is_bridge_in_config(&cfg, &b.raw) {
+                "saved".dimmed()
+            } else {
+                "NEW".green().bold()
+            };
             match res {
-                Ok(ms) => println!("  {} [{}] {:<28} {}ms", "✓".green(), b.transport, b.probe_target(), ms),
-                Err(e) => println!("  {} [{}] {:<28} unreachable ({e})", "✗".red(), b.transport, b.probe_target()),
+                Ok(ms) => println!(
+                    "  {} [{}] {:<28} {} {}ms",
+                    "✓".green(),
+                    b.transport,
+                    b.probe_target(),
+                    tag,
+                    ms
+                ),
+                Err(e) => println!(
+                    "  {} [{}] {:<28} {} unreachable ({e})",
+                    "✗".red(),
+                    b.transport,
+                    b.probe_target(),
+                    tag
+                ),
             }
         }
         Some(tested)
@@ -785,19 +819,48 @@ pub fn fetch_bridges(
 
     let selected_indices: Vec<usize> = if auto_all {
         if let Some(ref tested) = pretested {
+            let new_ok: Vec<usize> = tested
+                .iter()
+                .filter(|(i, r)| r.is_ok() && !torrc::is_bridge_in_config(&cfg, &fetched[*i].raw))
+                .map(|(i, _)| *i)
+                .collect();
             let ok: Vec<usize> = tested.iter().filter(|(_, r)| r.is_ok()).map(|(i, _)| *i).collect();
-            if ok.is_empty() {
-                (0..fetched.len()).collect()
-            } else {
+            if !new_ok.is_empty() {
+                new_ok
+            } else if !ok.is_empty() {
                 ok
+            } else {
+                (0..fetched.len()).collect()
             }
         } else {
-            (0..fetched.len()).collect()
+            let new_indices: Vec<usize> = fetched
+                .iter()
+                .enumerate()
+                .filter(|(_, b)| !torrc::is_bridge_in_config(&cfg, &b.raw))
+                .map(|(i, _)| i)
+                .collect();
+            if new_indices.is_empty() {
+                (0..fetched.len()).collect()
+            } else {
+                new_indices
+            }
         }
     } else {
         use std::io::{stdin, stdout, Write};
         for (i, b) in fetched.iter().enumerate() {
-            println!("  [{:>2}] {:<10} {:<28} ({})", i + 1, b.transport.magenta(), b.probe_target(), b.source);
+            let status_tag = if torrc::is_bridge_in_config(&cfg, &b.raw) {
+                "[saved]".dimmed()
+            } else {
+                "[NEW]  ".green().bold()
+            };
+            println!(
+                "  [{:>2}] {} {:<10} {:<28} ({})",
+                i + 1,
+                status_tag,
+                b.transport.magenta(),
+                b.probe_target(),
+                b.source
+            );
         }
         print!("\nSelect indices (e.g. 1,2,3 or 1-4 or 'all', 'q' cancel): ");
         stdout().flush()?;
@@ -846,7 +909,7 @@ pub fn fetch_bridges(
         println!("{}", format!("  ⚠ WARNING: {w}").yellow().bold());
     }
 
-    let replace = replace_opt.unwrap_or(true);
+    let replace = replace_opt.unwrap_or(false);
     let count = torrc::apply_selected_bridges_to_config(&mut cfg, &selected_lines, replace);
     save_and_sync_config(cfg, true)?;
     println!(
@@ -936,12 +999,12 @@ pub fn config_show() -> Result<()> {
 pub fn config_verify() -> Result<()> {
     let cfg = TorjetConfig::load_or_init()?;
     let custom = fs::read_to_string(paths::TORRC_CUSTOM_PATH).ok();
-    let rendered = torrc::render_torrc(&cfg, custom.as_deref());
-    let tmp = "/tmp/torjet-verify-torrc";
-    fs::write(tmp, &rendered)?;
-    let res = torrc::verify_torrc_file(tmp);
-    let _ = fs::remove_file(tmp);
-    res?;
+    if let Some(ref raw) = custom {
+        for w in torrc::check_custom_torrc_conflicts(raw) {
+            println!("{}", format!("⚠ {w}").yellow());
+        }
+    }
+    torrc::verify_rendered_torrc(&cfg, custom.as_deref())?;
     println!("{}", "✓ config.toml and generated torrc verified cleanly by Tor.".green());
     Ok(())
 }
@@ -975,6 +1038,204 @@ pub fn edit_config() -> Result<()> {
     } else if ipc::daemon_alive() {
         let updated = TorjetConfig::load_or_init()?;
         let _ = save_and_sync_config(updated, true);
+    }
+    Ok(())
+}
+
+fn prompt_line(prompt: &str) -> Result<String> {
+    use std::io::Write;
+    print!("{prompt}");
+    std::io::stdout().flush()?;
+    let mut ans = String::new();
+    std::io::stdin().read_line(&mut ans)?;
+    Ok(ans.trim().to_string())
+}
+
+fn print_torrc_advanced_warning() {
+    println!(
+        "{}",
+        "⚠  ADVANCED USERS ONLY — RAW TORRC OVERRIDES (/etc/torjet/torrc.custom)".yellow().bold()
+    );
+    println!(
+        "{}",
+        "   Directives added here bypass Torjet profiles and are appended to Tor's config."
+            .yellow()
+    );
+    println!(
+        "{}",
+        "   NEVER override TransPort, DNSPort, ControlPort, SocksPort, DataDirectory, User,"
+            .red()
+    );
+    println!(
+        "{}",
+        "   CookieAuthFile, RunAsDaemon, or set DisableNetwork 1 — leaks or outages will occur."
+            .red()
+    );
+}
+
+pub fn torrc_show(rendered: bool) -> Result<()> {
+    let cfg = TorjetConfig::load_or_init()?;
+    if rendered {
+        let custom = torrc::read_custom_torrc();
+        let text = torrc::render_torrc(
+            &cfg,
+            if custom.trim().is_empty() {
+                None
+            } else {
+                Some(custom.as_str())
+            },
+        );
+        println!("{text}");
+    } else {
+        print_torrc_advanced_warning();
+        println!();
+        let custom = torrc::read_custom_torrc();
+        if custom.trim().is_empty() {
+            println!("{}", "(no custom directives set in /etc/torjet/torrc.custom)".dimmed());
+        } else {
+            for w in torrc::check_custom_torrc_conflicts(&custom) {
+                println!("{}", format!("⚠ {w}").yellow());
+            }
+            println!("{custom}");
+        }
+    }
+    Ok(())
+}
+
+pub fn torrc_verify() -> Result<()> {
+    config_verify()
+}
+
+pub fn torrc_edit(skip_initial_confirm: bool, force_conflicts: bool) -> Result<()> {
+    let cfg = TorjetConfig::load_or_init()?;
+    let cfg_clone = cfg.clone();
+    torrc_edit_with(
+        &cfg,
+        skip_initial_confirm,
+        force_conflicts,
+        |candidate, force| {
+            if ipc::daemon_alive() {
+                match ipc::send_request(&IpcRequest::SaveCustomTorrc {
+                    content: candidate,
+                    force,
+                    restart_tor: true,
+                })? {
+                    IpcResponse::Ok { message } => Ok(format!("{message} & reloading running daemon Tor.")),
+                    IpcResponse::Error(e) => bail!("{e}"),
+                    _ => Ok("updated custom torrc.".into()),
+                }
+            } else {
+                torrc::validate_and_save_custom_torrc(&cfg_clone, &candidate, force)?;
+                let _ = torrc::write_runtime_torrc(&cfg_clone);
+                Ok("Verified and saved /etc/torjet/torrc.custom.".into())
+            }
+        },
+    )
+}
+
+/// Interactive `$EDITOR` flow for `/etc/torjet/torrc.custom` with advanced-user
+/// warnings, `tor --verify-config` validation, conflict prompt, and re-edit recovery.
+pub fn torrc_edit_with<F>(
+    cfg: &TorjetConfig,
+    skip_initial_confirm: bool,
+    force_conflicts: bool,
+    mut on_commit: F,
+) -> Result<()>
+where
+    F: FnMut(String, bool) -> Result<String>,
+{
+    print_torrc_advanced_warning();
+    if !skip_initial_confirm {
+        let ans = prompt_line("Proceed with editing raw /etc/torjet/torrc.custom? [y/N]: ")?;
+        if !ans.eq_ignore_ascii_case("y") && !ans.eq_ignore_ascii_case("yes") {
+            println!("Aborted without modifying torrc.custom.");
+            return Ok(());
+        }
+    }
+
+    fs::create_dir_all(paths::RUN_DIR).ok();
+    let staging = format!("{}/.torrc.custom.edit.{}", paths::RUN_DIR, std::process::id());
+    fs::write(&staging, torrc::read_custom_torrc_or_template())
+        .with_context(|| format!("creating staging file {staging}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&staging, fs::Permissions::from_mode(0o600));
+    }
+
+    let result = (|| -> Result<()> {
+        loop {
+            let (editor, status) = spawn_editor(&staging)?;
+            if !status.success() {
+                println!("{}", format!("{editor} exited with {status}").yellow());
+            }
+            let candidate = fs::read_to_string(&staging)
+                .with_context(|| format!("reading edited {staging}"))?;
+
+            if let Err(e) = torrc::verify_rendered_torrc(cfg, Some(&candidate)) {
+                println!("{}", format!("✗ Tor rejected this torrc:\n{e:#}").red());
+                let next = prompt_line("[e] Re-edit in editor or [q] Discard changes? [e/q]: ")?;
+                if next.eq_ignore_ascii_case("e") {
+                    continue;
+                }
+                println!("Discarded changes; live torrc.custom untouched.");
+                return Ok(());
+            }
+
+            let conflicts = torrc::check_custom_torrc_conflicts(&candidate);
+            let mut force = force_conflicts;
+            if !conflicts.is_empty() {
+                println!("{}", "⚠ Protected core directive conflict detected:".yellow().bold());
+                for c in &conflicts {
+                    println!("{}", format!("  - {c}").yellow());
+                }
+                if !force {
+                    let ans = prompt_line("Apply anyway despite conflict risk? [y/N/e(dit)]: ")?;
+                    if ans.eq_ignore_ascii_case("e") {
+                        continue;
+                    }
+                    if ans.eq_ignore_ascii_case("y") || ans.eq_ignore_ascii_case("yes") {
+                        force = true;
+                    } else {
+                        println!("Discarded changes; live torrc.custom untouched.");
+                        return Ok(());
+                    }
+                }
+            }
+
+            let msg = on_commit(candidate, force)?;
+            println!("{}", format!("✓ {msg}").green());
+            return Ok(());
+        }
+    })();
+
+    let _ = fs::remove_file(&staging);
+    result
+}
+
+pub fn torrc_reset(skip_confirm: bool) -> Result<()> {
+    if !skip_confirm {
+        let ans = prompt_line("Clear all custom directives in /etc/torjet/torrc.custom? [y/N]: ")?;
+        if !ans.eq_ignore_ascii_case("y") && !ans.eq_ignore_ascii_case("yes") {
+            println!("Aborted.");
+            return Ok(());
+        }
+    }
+    if ipc::daemon_alive() {
+        match ipc::send_request(&IpcRequest::SaveCustomTorrc {
+            content: String::new(),
+            force: true,
+            restart_tor: true,
+        })? {
+            IpcResponse::Ok { message } => println!("{}", format!("✓ {message}").green()),
+            IpcResponse::Error(e) => bail!("{e}"),
+            _ => {}
+        }
+    } else {
+        let cfg = TorjetConfig::load_or_init()?;
+        torrc::validate_and_save_custom_torrc(&cfg, "", true)?;
+        let _ = torrc::write_runtime_torrc(&cfg);
+        println!("{}", "✓ Reset /etc/torjet/torrc.custom to empty.".green());
     }
     Ok(())
 }

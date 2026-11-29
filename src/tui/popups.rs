@@ -8,7 +8,7 @@ use ratatui::Frame;
 
 use crate::ipc::TunnelState;
 
-use super::state::{self, BridgeSubTab, UiApp, PROFILE_CHOICES};
+use super::state::{self, BridgeSubTab, TorrcSubTab, UiApp, PROFILE_CHOICES};
 use super::theme::{centered_rect_bounded, format_ip_info, truncate_chars, Theme};
 
 pub(super) fn draw_ip_popup(f: &mut Frame, app: &mut UiApp) {
@@ -311,6 +311,18 @@ pub(super) fn draw_bridge_popup(f: &mut Frame, app: &mut UiApp) {
                 ));
                 for (idx, b) in snap.moat_items.iter().enumerate().take(end).skip(start) {
                     let is_sel = ui.moat_selected.get(idx).copied().unwrap_or(false);
+                    let is_new = !crate::torrc::is_bridge_in_config(&app.config, &b.raw);
+                    let src_badge = if is_new {
+                        Span::styled(
+                            format!("{:<9} ", truncate_chars(&format!("{}+", b.source), 9)),
+                            Style::default().fg(t.green).bg(if idx == ui.cursor { t.sel_bg } else { t.surface }),
+                        )
+                    } else {
+                        Span::styled(
+                            "saved     ",
+                            Style::default().fg(t.dim).bg(if idx == ui.cursor { t.sel_bg } else { t.surface }),
+                        )
+                    };
                     let lat_span = match snap.moat_latencies.get(idx).and_then(|o| o.as_ref()) {
                         Some(Ok(ms)) => Span::styled(format!("{ms}ms"), Style::default().fg(t.green)),
                         Some(Err(_)) => Span::styled("unreachable", Style::default().fg(t.red)),
@@ -322,7 +334,7 @@ pub(super) fn draw_bridge_popup(f: &mut Frame, app: &mut UiApp) {
                         is_sel,
                         &b.transport,
                         &b.probe_target(),
-                        Some(&b.source),
+                        Some(src_badge),
                         lat_span,
                     ));
                 }
@@ -355,7 +367,7 @@ fn bridge_table_row<'a>(
     checked: bool,
     transport: &str,
     target: &str,
-    source: Option<&str>,
+    source: Option<Span<'a>>,
     lat_span: Span<'a>,
 ) -> Line<'a> {
     let row_bg = if selected_row { t.sel_bg } else { t.surface };
@@ -379,11 +391,8 @@ fn bridge_table_row<'a>(
             Style::default().fg(t.fg).bg(row_bg),
         ),
     ];
-    if let Some(src) = source {
-        spans.push(Span::styled(
-            format!("{:<9} ", truncate_chars(src, 8)),
-            Style::default().fg(t.dim).bg(row_bg),
-        ));
+    if let Some(src_span) = source {
+        spans.push(src_span);
     }
     spans.push(lat_span);
     Line::from(spans)
@@ -435,6 +444,10 @@ pub(super) fn draw_settings_popup(f: &mut Frame, app: &mut UiApp) {
         (
             "TUI Theme (Space to cycle)",
             format!("{} ({})", cfg.general.theme, t.label),
+        ),
+        (
+            "Raw torrc Overrides (⚠ Expert Only)",
+            "Enter to open [E]".into(),
         ),
     ];
 
@@ -574,6 +587,7 @@ pub(super) fn draw_help_popup(f: &mut Frame, app: &mut UiApp) {
         ("Popups, Themes & Clipboard", t.green, &[
             ("b", "Bridge Manager (Moat fetch, B: auto-best 3, n/Paste: add)"),
             ("e / p", "Exit Country & Firewall Settings / Operating Profiles"),
+            ("E", "Advanced raw torrc editor/viewer (/etc/torjet/torrc.custom) [⚠ Expert]"),
             ("t", "Cycle theme (auto/custom/Omarchy/pywal, onion, tokyo, catppuccin, ansi)"),
             ("h / i", "Live Leak Audit / Public Exit IP Verification"),
             ("c / ctrl+q", "Copy exit IP/route/.onion (OSC 52) / Force teardown quit"),
@@ -603,6 +617,172 @@ pub(super) fn draw_help_popup(f: &mut Frame, app: &mut UiApp) {
         Paragraph::new(lines)
             .style(t.surface_style())
             .block(t.panel_surface("Torjet TUI Keybindings & Mouse Guide"))
+            .wrap(Wrap { trim: false }),
+        area,
+    );
+}
+
+pub(super) fn draw_torrc_popup(f: &mut Frame, app: &mut UiApp) {
+    let t = &app.theme;
+    let area = state::torrc_popup_area(f.area());
+    app.layout.active_popup_rect = Some(area);
+    f.render_widget(Clear, area);
+
+    let ui = &app.torrc_ui;
+    let mut lines = vec![
+        Line::from(vec![
+            Span::styled(
+                " ⚠ ADVANCED USERS ONLY ",
+                Style::default()
+                    .fg(t.badge_fg)
+                    .bg(t.red)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                " Raw directives bypass safety profiles. Do NOT override TransPort/DNSPort/ControlPort/User/DisableNetwork.",
+                Style::default().fg(t.yellow),
+            ),
+        ]),
+        Line::raw(""),
+    ];
+
+    let badge = |active: bool, label: &str| {
+        if active {
+            Span::styled(
+                format!(" {label} "),
+                Style::default()
+                    .fg(t.badge_fg)
+                    .bg(t.cyan)
+                    .add_modifier(Modifier::BOLD),
+            )
+        } else {
+            Span::styled(format!(" {label} "), Style::default().fg(t.dim))
+        }
+    };
+    let perm_badge = if ui.can_edit {
+        Span::styled("  [ROOT EDIT]", Style::default().fg(t.green))
+    } else {
+        Span::styled("  [READ-ONLY: sudo]", Style::default().fg(t.yellow))
+    };
+    lines.push(Line::from(vec![
+        badge(
+            ui.sub_tab == TorrcSubTab::Custom,
+            &format!("[1] custom ({})", ui.lines.len()),
+        ),
+        Span::raw(" "),
+        badge(
+            ui.sub_tab == TorrcSubTab::Rendered,
+            &format!("[2] effective ({})", ui.rendered_lines.len()),
+        ),
+        perm_badge,
+    ]));
+
+    for w in ui.warnings.iter().take(3) {
+        lines.push(Line::styled(format!("⚠ {w}"), Style::default().fg(t.yellow)));
+    }
+    if ui.add_mode {
+        lines.push(Line::raw(""));
+        lines.push(Line::styled(
+            "Add raw torrc line (e.g. `NumEntryGuards 2` or `CircuitBuildTimeout 30`):",
+            Style::default().fg(t.cyan),
+        ));
+        lines.push(Line::styled(
+            format!("> {}█", ui.add_input),
+            Style::default().fg(t.green).add_modifier(Modifier::BOLD),
+        ));
+    }
+    lines.push(Line::raw(""));
+
+    let active_lines = match ui.sub_tab {
+        TorrcSubTab::Custom => &ui.lines,
+        TorrcSubTab::Rendered => &ui.rendered_lines,
+    };
+    let max_vis = state::torrc_list_max_visible(area, ui.add_mode, ui.warnings.len());
+    if active_lines.is_empty() {
+        lines.push(Line::styled(
+            match ui.sub_tab {
+                TorrcSubTab::Custom => {
+                    "(empty — press 'n'/Paste to stage a custom directive or 'e' for $EDITOR)"
+                }
+                TorrcSubTab::Rendered => "(no rendered torrc snapshot loaded yet)",
+            },
+            Style::default().fg(t.dim),
+        ));
+    } else {
+        let start = ui.scroll_offset.min(active_lines.len().saturating_sub(1));
+        let end = (start + max_vis).min(active_lines.len());
+        let width_limit = area.width.saturating_sub(10) as usize;
+        for (idx, line) in active_lines.iter().enumerate().take(end).skip(start) {
+            let sel = idx == ui.cursor && ui.sub_tab == TorrcSubTab::Custom;
+            let bg = if sel { t.sel_bg } else { t.surface };
+            let trimmed = line.trim_start();
+            let text_spans = if trimmed.starts_with('#') {
+                vec![Span::styled(
+                    truncate_chars(line, width_limit),
+                    Style::default().fg(t.dim).bg(bg),
+                )]
+            } else {
+                let mut parts = trimmed.splitn(2, char::is_whitespace);
+                let key = parts.next().unwrap_or("");
+                let rest = parts.next().unwrap_or("");
+                let key_col = if crate::torrc::is_protected_torrc_key(&key.to_ascii_lowercase()) {
+                    t.red
+                } else {
+                    t.cyan
+                };
+                vec![
+                    Span::styled(
+                        key.to_string(),
+                        Style::default()
+                            .fg(key_col)
+                            .bg(bg)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        truncate_chars(&format!(" {rest}"), width_limit.saturating_sub(key.len())),
+                        Style::default().fg(t.fg).bg(bg),
+                    ),
+                ]
+            };
+            let mut row = vec![
+                Span::styled(
+                    if sel { "▶ " } else { "  " },
+                    Style::default().fg(t.cyan).bg(bg),
+                ),
+                Span::styled(
+                    format!("{:>3} │ ", idx + 1),
+                    Style::default().fg(t.dim).bg(bg),
+                ),
+            ];
+            row.extend(text_spans);
+            lines.push(Line::from(row));
+        }
+    }
+
+    lines.push(Line::raw(""));
+    if let Some(ref msg) = ui.status_msg {
+        let col = if msg.starts_with('✗') {
+            t.red
+        } else if msg.starts_with('⚠') {
+            t.yellow
+        } else {
+            t.green
+        };
+        lines.push(Line::styled(msg.clone(), Style::default().fg(col)));
+    }
+    lines.push(Line::styled(
+        if ui.sub_tab == TorrcSubTab::Custom {
+            "Tab/1-2: view · e: $EDITOR · n/Paste: add · d: del · v: verify · Enter/s: save & reload · X: reset · Esc: close"
+        } else {
+            "Tab/1-2: switch to custom · ↑/↓/PgUp/PgDn: scroll · Esc: close"
+        },
+        Style::default().fg(t.accent),
+    ));
+
+    f.render_widget(
+        Paragraph::new(lines)
+            .style(t.surface_style())
+            .block(t.panel_surface("Advanced Raw torrc (/etc/torjet/torrc.custom)"))
             .wrap(Wrap { trim: false }),
         area,
     );

@@ -92,6 +92,7 @@ pub(super) struct BridgeManagerUi {
     pub sub_tab: BridgeSubTab,
     pub replace_mode: bool,
     pub moat_selected: Vec<bool>,
+    pub last_moat_epoch: u64,
     pub cursor: usize,
     pub scroll_offset: usize,
     pub add_input_mode: bool,
@@ -136,6 +137,76 @@ pub(super) struct ProfilePopupUi {
     pub cursor: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum TorrcSubTab {
+    #[default]
+    Custom,
+    Rendered,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(super) struct TorrcPopupUi {
+    pub show_popup: bool,
+    pub sub_tab: TorrcSubTab,
+    pub lines: Vec<String>,
+    pub rendered_lines: Vec<String>,
+    pub can_edit: bool,
+    pub warnings: Vec<String>,
+    pub cursor: usize,
+    pub scroll_offset: usize,
+    pub add_mode: bool,
+    pub add_input: String,
+    pub confirm_force: bool,
+    pub confirm_reset: bool,
+    pub status_msg: Option<String>,
+}
+
+impl TorrcPopupUi {
+    pub fn load_info(&mut self, info: crate::ipc::TorrcInfo) {
+        self.lines = info
+            .custom
+            .lines()
+            .map(ToString::to_string)
+            .collect();
+        self.rendered_lines = info
+            .rendered
+            .lines()
+            .map(ToString::to_string)
+            .collect();
+        self.can_edit = info.can_edit;
+        self.warnings = info.warnings;
+        self.confirm_force = false;
+        self.confirm_reset = false;
+        let active_len = match self.sub_tab {
+            TorrcSubTab::Custom => self.lines.len(),
+            TorrcSubTab::Rendered => self.rendered_lines.len(),
+        };
+        if active_len == 0 {
+            self.cursor = 0;
+            self.scroll_offset = 0;
+        } else if self.cursor >= active_len {
+            self.cursor = active_len - 1;
+        }
+    }
+
+    pub fn move_up(&mut self, delta: usize) {
+        self.cursor = self.cursor.saturating_sub(delta);
+        if self.cursor < self.scroll_offset {
+            self.scroll_offset = self.cursor;
+        }
+    }
+
+    pub fn move_down(&mut self, delta: usize, total: usize, max_visible: usize) {
+        let vis = max_visible.max(1);
+        if total > 0 {
+            self.cursor = (self.cursor + delta).min(total - 1);
+            if self.cursor >= self.scroll_offset + vis {
+                self.scroll_offset = self.cursor + 1 - vis;
+            }
+        }
+    }
+}
+
 /// Interactive hitboxes recorded each draw pass for accurate mouse interaction.
 #[derive(Debug, Clone, Default)]
 pub(super) struct LayoutRegions {
@@ -167,6 +238,7 @@ pub(super) struct UiApp {
     pub bridge_ui: BridgeManagerUi,
     pub settings_ui: SettingsPopupUi,
     pub profile_ui: ProfilePopupUi,
+    pub torrc_ui: TorrcPopupUi,
     pub theme: Theme,
     pub theme_stamp: String,
     pub ui_start: Instant,
@@ -176,8 +248,9 @@ pub(super) struct UiApp {
 
 impl UiApp {
     pub fn new(snapshot: DaemonSnapshot, config: TorjetConfig, attached_remote: bool) -> Self {
-        let moat_len = snapshot.moat_items.len();
         let (theme, theme_stamp) = resolve_theme(&config.general.theme);
+        let moat_selected = compute_default_moat_selection(&config, &snapshot.moat_items);
+        let last_moat_epoch = snapshot.moat_epoch;
         Self {
             snapshot,
             config,
@@ -197,12 +270,14 @@ impl UiApp {
             show_health_popup: false,
             show_help_popup: false,
             bridge_ui: BridgeManagerUi {
-                moat_selected: vec![false; moat_len],
-                replace_mode: true,
+                moat_selected,
+                last_moat_epoch,
+                replace_mode: false,
                 ..Default::default()
             },
             settings_ui: SettingsPopupUi::default(),
             profile_ui: ProfilePopupUi::default(),
+            torrc_ui: TorrcPopupUi::default(),
             theme,
             theme_stamp,
             ui_start: Instant::now(),
@@ -228,6 +303,7 @@ impl UiApp {
             || self.bridge_ui.show_popup
             || self.settings_ui.show_popup
             || self.profile_ui.show_popup
+            || self.torrc_ui.show_popup
     }
 
     pub fn close_all_popups(&mut self) {
@@ -240,7 +316,25 @@ impl UiApp {
         self.settings_ui.custom_exit_mode = false;
         self.settings_ui.custom_proxy_mode = false;
         self.profile_ui.show_popup = false;
+        self.torrc_ui.show_popup = false;
+        self.torrc_ui.add_mode = false;
+        self.torrc_ui.confirm_force = false;
+        self.torrc_ui.confirm_reset = false;
     }
+}
+
+pub(super) fn compute_default_moat_selection(
+    cfg: &TorjetConfig,
+    items: &[crate::torrc::FetchedBridge],
+) -> Vec<bool> {
+    items
+        .iter()
+        .map(|b| {
+            let supported = !b.transport.eq_ignore_ascii_case("snowflake")
+                || crate::paths::find_transport_bin("snowflake").is_some();
+            supported && !crate::torrc::is_bridge_in_config(cfg, &b.raw)
+        })
+        .collect()
 }
 
 /// Compute the centered modal rectangle for the Bridge Manager popup.
@@ -255,4 +349,17 @@ pub(super) fn bridge_list_max_visible(popup_area: Rect, add_input_mode: bool) ->
         .height
         .saturating_sub(if add_input_mode { 14 } else { 11 }) as usize)
         .max(4)
+}
+
+/// Compute the centered modal rectangle for the Advanced Raw torrc popup.
+pub(super) fn torrc_popup_area(term: Rect) -> Rect {
+    centered_rect_bounded(76, 90, 22, 86, term)
+}
+
+/// Compute how many torrc lines fit inside the Raw torrc popup.
+pub(super) fn torrc_list_max_visible(popup_area: Rect, add_mode: bool, warn_count: usize) -> usize {
+    let overhead = 11u16
+        + if add_mode { 3 } else { 0 }
+        + (warn_count.min(3) as u16);
+    (popup_area.height.saturating_sub(overhead) as usize).max(4)
 }

@@ -132,8 +132,17 @@ enum Commands {
         #[command(subcommand)]
         action: ConfigSubcommand,
     },
-    /// Edit `/etc/torjet/config.toml` in $EDITOR
-    Edit,
+    /// [ADVANCED] Inspect, edit, verify, or reset custom raw torrc overrides (`/etc/torjet/torrc.custom`)
+    Torrc {
+        #[command(subcommand)]
+        action: Option<TorrcSubcommand>,
+    },
+    /// Edit `/etc/torjet/config.toml` (or `--torrc` for `/etc/torjet/torrc.custom`) in $EDITOR
+    Edit {
+        /// Edit advanced raw torrc overrides (`/etc/torjet/torrc.custom`) instead of config.toml
+        #[arg(long)]
+        torrc: bool,
+    },
     /// Remove torjet: stop daemon, restore networking, delete binary/units
     Uninstall {
         #[arg(long)]
@@ -197,6 +206,30 @@ enum ConfigSubcommand {
     Edit,
     /// Validate config.toml + generated torrc using `tor --verify-config`
     Verify,
+}
+
+#[derive(Subcommand)]
+enum TorrcSubcommand {
+    /// Print `/etc/torjet/torrc.custom` (or complete rendered `/run/torjet/torrc` with `--rendered`)
+    Show {
+        #[arg(long)]
+        rendered: bool,
+    },
+    /// Print raw custom torrc path (`/etc/torjet/torrc.custom`)
+    Path,
+    /// Edit `/etc/torjet/torrc.custom` in $EDITOR with pre-commit `tor --verify-config` check [ADVANCED]
+    Edit {
+        /// Skip confirmation prompt (still enforces `tor --verify-config` validation)
+        #[arg(short, long)]
+        yes: bool,
+    },
+    /// Validate `/etc/torjet/torrc.custom` and check for protected directive conflicts
+    Verify,
+    /// Clear all custom overrides in `/etc/torjet/torrc.custom`
+    Reset {
+        #[arg(short, long)]
+        yes: bool,
+    },
 }
 
 pub fn require_root_fn(action: &str) {
@@ -375,9 +408,31 @@ fn main() {
             }
             ConfigSubcommand::Verify => cli_cmds::config_verify(),
         },
-        Some(Commands::Edit) => {
-            require_root_fn("edit");
-            cli_cmds::edit_config()
+        Some(Commands::Torrc { action }) => match action {
+            None => cli_cmds::torrc_show(false),
+            Some(TorrcSubcommand::Show { rendered }) => cli_cmds::torrc_show(rendered),
+            Some(TorrcSubcommand::Path) => {
+                println!("{}", paths::TORRC_CUSTOM_PATH);
+                Ok(())
+            }
+            Some(TorrcSubcommand::Edit { yes }) => {
+                require_root_fn("torrc edit");
+                cli_cmds::torrc_edit(yes, yes)
+            }
+            Some(TorrcSubcommand::Verify) => cli_cmds::torrc_verify(),
+            Some(TorrcSubcommand::Reset { yes }) => {
+                require_root_fn("torrc reset");
+                cli_cmds::torrc_reset(yes)
+            }
+        },
+        Some(Commands::Edit { torrc: raw_torrc }) => {
+            if raw_torrc {
+                require_root_fn("edit --torrc");
+                cli_cmds::torrc_edit(false, false)
+            } else {
+                require_root_fn("edit");
+                cli_cmds::edit_config()
+            }
         }
         Some(Commands::Uninstall { purge, yes }) => {
             require_root_fn("uninstall");

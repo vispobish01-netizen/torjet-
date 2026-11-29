@@ -8,18 +8,21 @@ use ratatui::layout::Rect;
 use crate::config::{normalize_bridge_raw, BridgeEntry};
 use crate::ipc::{IpcRequest, IpcResponse, TorState, TunnelState};
 
-use super::state::{self, BridgeSubTab, RightTab, UiApp, PROFILE_CHOICES};
+use super::state::{self, BridgeSubTab, RightTab, TorrcSubTab, UiApp, PROFILE_CHOICES};
 use super::theme::{copy_to_clipboard, next_theme_name, rect_contains, truncate_chars};
 use super::Backend;
 
 pub(super) enum InputAction {
     Continue,
+    OpenTorrcEditor,
     Quit,
     ForceTeardownQuit,
 }
 
 pub(super) fn handle_paste(text: &str, app: &mut UiApp, backend: &Backend) {
-    if app.bridge_ui.show_popup {
+    if app.torrc_ui.show_popup {
+        handle_torrc_paste(text, app);
+    } else if app.bridge_ui.show_popup {
         handle_bridge_paste(text, app, backend);
     } else if app.settings_ui.show_popup && app.settings_ui.custom_proxy_mode {
         app.settings_ui.custom_proxy_input.push_str(text.trim());
@@ -39,7 +42,9 @@ pub(super) fn handle_mouse(
 
     match mouse.kind {
         MouseEventKind::ScrollUp => {
-            if app.bridge_ui.show_popup {
+            if app.torrc_ui.show_popup {
+                app.torrc_ui.move_up(3);
+            } else if app.bridge_ui.show_popup {
                 app.bridge_ui.move_up(3);
             } else if !app.any_popup_open() {
                 match app.right_tab {
@@ -51,7 +56,19 @@ pub(super) fn handle_mouse(
             }
         }
         MouseEventKind::ScrollDown => {
-            if app.bridge_ui.show_popup {
+            if app.torrc_ui.show_popup {
+                let popup_area = state::torrc_popup_area(term_rect);
+                let max_vis = state::torrc_list_max_visible(
+                    popup_area,
+                    app.torrc_ui.add_mode,
+                    app.torrc_ui.warnings.len(),
+                );
+                let total = match app.torrc_ui.sub_tab {
+                    TorrcSubTab::Custom => app.torrc_ui.lines.len(),
+                    TorrcSubTab::Rendered => app.torrc_ui.rendered_lines.len(),
+                };
+                app.torrc_ui.move_down(3, total, max_vis);
+            } else if app.bridge_ui.show_popup {
                 let popup_area = state::bridge_popup_area(term_rect);
                 let max_vis =
                     state::bridge_list_max_visible(popup_area, app.bridge_ui.add_input_mode);
@@ -159,6 +176,9 @@ pub(super) fn handle_key(
             _ => {}
         }
         return InputAction::Continue;
+    }
+    if app.torrc_ui.show_popup {
+        return handle_torrc_popup_key(key.code, app, backend, term_rect);
     }
     if app.bridge_ui.show_popup {
         handle_bridge_popup_key(key.code, app, backend, term_rect);
@@ -268,11 +288,14 @@ pub(super) fn handle_key(
             refresh_config(app, backend);
             switch_to_moat_tab(app, backend);
         }
-        (KeyCode::Char('e'), _) | (KeyCode::Char('E'), _) => {
+        (KeyCode::Char('e'), KeyModifiers::NONE) => {
             app.settings_ui.show_popup = true;
             app.settings_ui.cursor = 0;
             app.settings_ui.status_msg = None;
             refresh_config(app, backend);
+        }
+        (KeyCode::Char('E'), _) => {
+            open_torrc_popup(app, backend);
         }
         (KeyCode::Char('p'), _) | (KeyCode::Char('P'), _) => {
             app.profile_ui.show_popup = true;
@@ -511,7 +534,7 @@ fn handle_bridge_paste(text: &str, app: &mut UiApp, backend: &Backend) {
 /// Picks up to 3 fastest reachable Moat bridges and saves them to `config.toml`.
 pub(super) fn finish_auto_best_bridges(app: &mut UiApp, backend: &Backend) {
     app.bridge_ui.auto_best_pending = false;
-    let mut ranked: Vec<(usize, u64, String)> = app
+    let mut ranked: Vec<(bool, usize, u64, String)> = app
         .snapshot
         .moat_items
         .iter()
@@ -522,8 +545,9 @@ pub(super) fn finish_auto_best_bridges(app: &mut UiApp, backend: &Backend) {
             if !compatible {
                 return None;
             }
+            let is_new = !crate::torrc::is_bridge_in_config(&app.config, &b.raw);
             match app.snapshot.moat_latencies.get(i).and_then(|o| o.as_ref()) {
-                Some(Ok(ms)) => Some((i, *ms, b.raw.clone())),
+                Some(Ok(ms)) => Some((is_new, i, *ms, b.raw.clone())),
                 _ => None,
             }
         })
@@ -535,13 +559,14 @@ pub(super) fn finish_auto_best_bridges(app: &mut UiApp, backend: &Backend) {
         return;
     }
 
-    ranked.sort_by_key(|(_, ms, _)| *ms);
+    // Prefer bridges the user does NOT already have configured, then lowest latency.
+    ranked.sort_by_key(|(is_new, _, ms, _)| (!*is_new, *ms));
     ranked.truncate(3);
 
     app.bridge_ui.moat_selected.fill(false);
     let mut chosen = Vec::with_capacity(ranked.len());
     let mut latencies = Vec::with_capacity(ranked.len());
-    for (idx, ms, raw) in ranked {
+    for (_, idx, ms, raw) in ranked {
         if let Some(sel) = app.bridge_ui.moat_selected.get_mut(idx) {
             *sel = true;
         }
@@ -738,9 +763,13 @@ fn handle_moat_bridge_key(code: KeyCode, app: &mut UiApp, backend: &Backend, max
                     app.bridge_ui.replace_mode,
                 );
                 save_config(app, backend, true);
-                app.bridge_ui.status_msg = Some(format!(
-                    "Applied {added} bridge(s) from torproject.org & reloading Tor!"
-                ));
+                app.bridge_ui.moat_selected =
+                    state::compute_default_moat_selection(&app.config, &app.snapshot.moat_items);
+                app.bridge_ui.status_msg = Some(if added > 0 {
+                    format!("Added {added} bridge(s) from torproject.org & reloading Tor!")
+                } else {
+                    "Selected bridges are already in My Bridges (existing list kept).".into()
+                });
             }
         }
         _ => {}
@@ -792,7 +821,7 @@ fn handle_settings_popup_key(code: KeyCode, app: &mut UiApp, backend: &Backend) 
         return;
     }
 
-    const ROWS: usize = 9;
+    const ROWS: usize = 10;
     match code {
         KeyCode::Esc | KeyCode::Char('e') | KeyCode::Char('q') => {
             app.settings_ui.show_popup = false;
@@ -832,6 +861,10 @@ fn handle_settings_popup_key(code: KeyCode, app: &mut UiApp, backend: &Backend) 
                 app.config.general.theme = next.to_string();
                 app.refresh_theme();
             }
+            9 => {
+                app.settings_ui.show_popup = false;
+                open_torrc_popup(app, backend);
+            }
             _ => {}
         },
         KeyCode::Char('s') | KeyCode::Char('S') => {
@@ -869,4 +902,246 @@ fn handle_profile_popup_key(code: KeyCode, app: &mut UiApp, backend: &Backend) {
         }
         _ => {}
     }
+}
+
+pub(super) fn open_torrc_popup(app: &mut UiApp, backend: &Backend) {
+    app.torrc_ui.show_popup = true;
+    app.torrc_ui.add_mode = false;
+    app.torrc_ui.add_input.clear();
+    app.torrc_ui.confirm_force = false;
+    app.torrc_ui.confirm_reset = false;
+    app.torrc_ui.status_msg = None;
+    refresh_torrc_info(app, backend);
+}
+
+pub(super) fn refresh_torrc_info(app: &mut UiApp, backend: &Backend) {
+    if let Ok(IpcResponse::Torrc(info)) = backend.send(IpcRequest::GetTorrc) {
+        app.torrc_ui.load_info(*info);
+    }
+}
+
+fn handle_torrc_paste(text: &str, app: &mut UiApp) {
+    if !app.torrc_ui.can_edit {
+        app.torrc_ui.status_msg = Some("✗ Run `sudo torjet` to modify torrc.custom".into());
+        return;
+    }
+    if app.torrc_ui.add_mode {
+        let cleaned: String = text.chars().filter(|&c| c != '\n' && c != '\r').collect();
+        if app.torrc_ui.add_input.len() + cleaned.len() < 512 {
+            app.torrc_ui.add_input.push_str(&cleaned);
+        }
+        return;
+    }
+    let mut added = 0usize;
+    for raw in text.lines() {
+        let t = raw.trim();
+        if !t.is_empty() {
+            app.torrc_ui.lines.push(t.to_string());
+            added += 1;
+        }
+    }
+    if added > 0 {
+        let joined = app.torrc_ui.lines.join("\n");
+        app.torrc_ui.warnings = crate::torrc::check_custom_torrc_conflicts(&joined);
+        app.torrc_ui.sub_tab = TorrcSubTab::Custom;
+        app.torrc_ui.cursor = app.torrc_ui.lines.len().saturating_sub(1);
+        app.torrc_ui.status_msg = Some(format!(
+            "Staged {added} pasted line(s) — press Enter/s to verify & save"
+        ));
+    }
+}
+
+fn handle_torrc_popup_key(
+    code: KeyCode,
+    app: &mut UiApp,
+    backend: &Backend,
+    term_rect: Rect,
+) -> InputAction {
+    let popup_area = state::torrc_popup_area(term_rect);
+    let max_vis = state::torrc_list_max_visible(
+        popup_area,
+        app.torrc_ui.add_mode,
+        app.torrc_ui.warnings.len(),
+    );
+
+    if app.torrc_ui.add_mode {
+        match code {
+            KeyCode::Esc => {
+                app.torrc_ui.add_mode = false;
+                app.torrc_ui.add_input.clear();
+            }
+            KeyCode::Backspace => {
+                app.torrc_ui.add_input.pop();
+            }
+            KeyCode::Enter => {
+                let line = app.torrc_ui.add_input.trim().to_string();
+                app.torrc_ui.add_mode = false;
+                app.torrc_ui.add_input.clear();
+                if !line.is_empty() {
+                    app.torrc_ui.lines.push(line);
+                    let joined = app.torrc_ui.lines.join("\n");
+                    app.torrc_ui.warnings = crate::torrc::check_custom_torrc_conflicts(&joined);
+                    app.torrc_ui.cursor = app.torrc_ui.lines.len().saturating_sub(1);
+                    app.torrc_ui.confirm_force = false;
+                    app.torrc_ui.status_msg = Some(
+                        "Staged custom directive — press 'v' to verify or Enter/s to save & reload".into(),
+                    );
+                }
+            }
+            KeyCode::Char(c) if app.torrc_ui.add_input.len() < 512 => {
+                app.torrc_ui.add_input.push(c);
+            }
+            _ => {}
+        }
+        return InputAction::Continue;
+    }
+
+    let total = match app.torrc_ui.sub_tab {
+        TorrcSubTab::Custom => app.torrc_ui.lines.len(),
+        TorrcSubTab::Rendered => app.torrc_ui.rendered_lines.len(),
+    };
+
+    match code {
+        KeyCode::Esc | KeyCode::Char('q') => {
+            app.torrc_ui.show_popup = false;
+        }
+        KeyCode::Char('1') => {
+            app.torrc_ui.sub_tab = TorrcSubTab::Custom;
+            app.torrc_ui.cursor = 0;
+            app.torrc_ui.scroll_offset = 0;
+        }
+        KeyCode::Char('2') => {
+            app.torrc_ui.sub_tab = TorrcSubTab::Rendered;
+            app.torrc_ui.cursor = 0;
+            app.torrc_ui.scroll_offset = 0;
+        }
+        KeyCode::Tab => {
+            app.torrc_ui.sub_tab = match app.torrc_ui.sub_tab {
+                TorrcSubTab::Custom => TorrcSubTab::Rendered,
+                TorrcSubTab::Rendered => TorrcSubTab::Custom,
+            };
+            app.torrc_ui.cursor = 0;
+            app.torrc_ui.scroll_offset = 0;
+        }
+        KeyCode::Up | KeyCode::Char('k') => app.torrc_ui.move_up(1),
+        KeyCode::Down | KeyCode::Char('j') => app.torrc_ui.move_down(1, total, max_vis),
+        KeyCode::PageUp => app.torrc_ui.move_up(max_vis.max(4)),
+        KeyCode::PageDown => app.torrc_ui.move_down(max_vis.max(4), total, max_vis),
+        KeyCode::Char('n') | KeyCode::Char('+') if app.torrc_ui.sub_tab == TorrcSubTab::Custom => {
+            if !app.torrc_ui.can_edit {
+                app.torrc_ui.status_msg = Some(
+                    "✗ Read-only: run `sudo torjet` or `sudo torjet torrc edit`".into(),
+                );
+            } else {
+                app.torrc_ui.add_mode = true;
+                app.torrc_ui.add_input.clear();
+                app.torrc_ui.confirm_force = false;
+                app.torrc_ui.confirm_reset = false;
+                app.torrc_ui.status_msg = None;
+            }
+        }
+        KeyCode::Char('d') | KeyCode::Delete if app.torrc_ui.sub_tab == TorrcSubTab::Custom => {
+            if !app.torrc_ui.can_edit {
+                app.torrc_ui.status_msg = Some("✗ Root required to modify torrc.custom".into());
+            } else if app.torrc_ui.cursor < app.torrc_ui.lines.len() {
+                app.torrc_ui.lines.remove(app.torrc_ui.cursor);
+                if app.torrc_ui.cursor >= app.torrc_ui.lines.len() && app.torrc_ui.cursor > 0 {
+                    app.torrc_ui.cursor -= 1;
+                }
+                let joined = app.torrc_ui.lines.join("\n");
+                app.torrc_ui.warnings = crate::torrc::check_custom_torrc_conflicts(&joined);
+                app.torrc_ui.confirm_force = false;
+                app.torrc_ui.status_msg =
+                    Some("Removed line (press Enter/s to verify & save)".into());
+            }
+        }
+        KeyCode::Char('e') => {
+            if !app.torrc_ui.can_edit {
+                app.torrc_ui.status_msg = Some(
+                    "✗ Root required: exit and run `sudo torjet torrc edit`".into(),
+                );
+            } else {
+                return InputAction::OpenTorrcEditor;
+            }
+        }
+        KeyCode::Char('v') => {
+            let content = app.torrc_ui.lines.join("\n");
+            app.torrc_ui.warnings = crate::torrc::check_custom_torrc_conflicts(&content);
+            match crate::torrc::verify_rendered_torrc(&app.config, Some(&content)) {
+                Ok(()) => {
+                    if app.torrc_ui.warnings.is_empty() {
+                        app.torrc_ui.status_msg =
+                            Some("✓ `tor --verify-config` passed with zero conflicts!".into());
+                    } else {
+                        app.torrc_ui.status_msg = Some(
+                            "⚠ Syntax valid by Tor, but protected directive warning above!".into(),
+                        );
+                    }
+                }
+                Err(e) => {
+                    app.torrc_ui.status_msg = Some(format!(
+                        "✗ {}",
+                        truncate_chars(&format!("{e:#}").replace('\n', " "), 120)
+                    ));
+                }
+            }
+        }
+        KeyCode::Char('s') | KeyCode::Char('S') | KeyCode::Enter
+            if app.torrc_ui.sub_tab == TorrcSubTab::Custom =>
+        {
+            if !app.torrc_ui.can_edit {
+                app.torrc_ui.status_msg = Some(
+                    "✗ Read-only: run `sudo torjet` to apply raw torrc overrides".into(),
+                );
+            } else {
+                let content = app.torrc_ui.lines.join("\n");
+                match backend.send(IpcRequest::SaveCustomTorrc {
+                    content,
+                    force: app.torrc_ui.confirm_force,
+                    restart_tor: true,
+                }) {
+                    Ok(IpcResponse::Ok { message }) => {
+                        app.torrc_ui.confirm_force = false;
+                        refresh_torrc_info(app, backend);
+                        app.torrc_ui.status_msg = Some(format!("✓ {message} & reloading Tor!"));
+                    }
+                    Ok(IpcResponse::Error(err)) if err.contains("protected directive conflict") => {
+                        app.torrc_ui.confirm_force = true;
+                        app.torrc_ui.status_msg = Some(
+                            "⚠ Protected core directive detected! Press Enter/s again to force-apply".into(),
+                        );
+                    }
+                    Ok(IpcResponse::Error(err)) => {
+                        app.torrc_ui.confirm_force = false;
+                        app.torrc_ui.status_msg =
+                            Some(format!("✗ {}", truncate_chars(&err.replace('\n', " "), 120)));
+                    }
+                    Err(e) => {
+                        app.torrc_ui.status_msg = Some(format!("✗ {e:#}"));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        KeyCode::Char('X') if app.torrc_ui.sub_tab == TorrcSubTab::Custom => {
+            if !app.torrc_ui.can_edit {
+                app.torrc_ui.status_msg = Some("✗ Root required to reset torrc.custom".into());
+            } else if !app.torrc_ui.confirm_reset {
+                app.torrc_ui.confirm_reset = true;
+                app.torrc_ui.status_msg =
+                    Some("⚠ Press 'X' again to clear torrc.custom and reload Tor".into());
+            } else {
+                app.torrc_ui.confirm_reset = false;
+                let _ = backend.send(IpcRequest::SaveCustomTorrc {
+                    content: String::new(),
+                    force: true,
+                    restart_tor: true,
+                });
+                refresh_torrc_info(app, backend);
+                app.torrc_ui.status_msg = Some("✓ Reset torrc.custom & reloading Tor!".into());
+            }
+        }
+        _ => {}
+    }
+    InputAction::Continue
 }

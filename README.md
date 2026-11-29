@@ -1,6 +1,6 @@
 <div align="center">
 
-# TORJET `v1.0.0`
+# TORJET `v1.0.1`
 
 **Daemonized zero-leak transparent Tor router, kernel `cgroup v2` split-tunneler, caching DNS forwarder & real-time TUI control plane for Linux.**
 
@@ -116,9 +116,9 @@ torjet run --socks-env ./my-go-scanner
 torjet bypass firefox
 ```
 
-### 3. Anti-Censorship: Moat Bridges, Custom Paste & Proxy Chaining
+### 3. Anti-Censorship: Dynamic Moat (`bridgedb`), Custom Paste & Proxy Chaining
 ```bash
-torjet fetch-bridges             # Fetch default obfs4/webtunnel/snowflake bridges from bridges.torproject.org
+torjet fetch-bridges             # Fetch fresh bridgedb + builtin bridges from bridges.torproject.org (appends new ones safely)
 torjet bridges test              # Parallel reachability + latency probe across configured bridges
 torjet bridges rotate            # Move to next working bridge & reload Tor cleanly
 ```
@@ -151,7 +151,7 @@ Launching `torjet` (attaching unprivileged to `torjetd` when your user is in gro
 - **`[2] Circuits & Streams`**: Live visual multi-hop path topology (`[You] ─▶ [Guard] ─▶ [Middle] ─▶ [Exit] ─▶ [Web]`) enriched with relay IPs and GeoIP country badges (`GETINFO ip-to-country`), attached streams, `.onion` hostnames, and instant circuit closing/rebuild (`x`).
 - **`[3] DNS Monitor`**: Real-time query table from Torjet's pipelined caching DNS forwarder with cache hit rate (`Hits%`), average latency, `NXDOMAIN`/`.onion` counters, live domain filtering (`/`), and sorting (`s`: `Recent` / `Slowest` / `Cache Hits`).
 - **`[4] Apps`**: Live list of processes isolated inside `/sys/fs/cgroup/torjet-tunnel` and `/sys/fs/cgroup/torjet-bypass`.
-- **Bridge Manager (`b`)**: One-key Moat fetch (`r`), parallel bridge testing (`t`), **Auto-Best Top 3** latency selection (`B`), bracketed multi-line paste, and custom bridge entry (`n`).
+- **Bridge Manager (`b`)**: Fetches dynamic `bridgedb` pools (`/moat/circumvention/settings`) plus `defaults`/`builtin`, prioritizes bridges not yet configured, defaults to **Append** mode (keeping existing user bridges intact even when a new bridge reuses an IP with a new port/cert), supports parallel probe (`t`), **Auto-Best Top 3** (`B`), and multi-line paste (`n`).
 - **Diagnostic Hint Banner**: Automatically surfaces actionable hints (e.g., `ExcludeNodes` conflicts or clock skew) directly inside the `Status` panel.
 - **OSC 52 Clipboard (`c`)**: Copies your verified Exit IP, selected circuit route, or `.onion` address over local Wayland/X11 or SSH sessions.
 
@@ -167,6 +167,7 @@ Launching `torjet` (attaching unprivileged to `torjetd` when your user is in gro
 | `x` / `Del` *(Circuits)* | Close selected Tor circuit (`CLOSECIRCUIT`) and build a new path |
 | `b` / `B` *(in Moat)* | Bridge Manager · Auto-probe & apply Top 3 fastest reachable bridges |
 | `e` / `p` / `t` | Exit Country & Firewall Settings · Profiles · Cycle TUI Theme |
+| `E` *(Shift+e)* | Advanced raw `torrc` editor/viewer (`/etc/torjet/torrc.custom`, ⚠ Expert Only) |
 | `h` / `i` / `c` / `?` | Leak Audit · IP Verification · OSC 52 Copy · Full Help Overlay |
 | `q` / `ctrl+c` / `ctrl+q` | Detach/quit · Clean exit · Force remote daemon teardown |
 
@@ -235,6 +236,23 @@ Validate configuration & generated `torrc` at any time without mutating firewall
 ```bash
 torjet config verify
 ```
+
+### Advanced Raw `torrc` Overrides (`/etc/torjet/torrc.custom`)
+
+> **WARNING — ADVANCED USERS ONLY**  
+> Directives in `/etc/torjet/torrc.custom` are appended directly to `/run/torjet/torrc` and bypass Torjet's profile guardrails. **Never override** `TransPort`, `DNSPort`, `ControlPort`, `SocksPort`, `DataDirectory`, `CookieAuthFile`, `User`, `RunAsDaemon`, or `DisableNetwork 1`, as doing so can break transparent routing or introduce traffic leaks.
+
+Torjet validates every raw change via `tor --verify-config` before committing (with `visudo`-style re-edit recovery if invalid) and flags protected-directive conflicts:
+
+```bash
+torjet torrc show [--rendered]   # View custom overrides (or full effective /run/torjet/torrc)
+sudo torjet torrc edit           # Edit /etc/torjet/torrc.custom in $EDITOR with pre-commit verification
+sudo torjet edit --torrc         # Alias for torrc edit
+torjet torrc verify              # Validate & scan for protected core directive conflicts
+sudo torjet torrc reset          # Clear all custom overrides cleanly
+```
+
+You can also inspect, stage, verify (`v`), open `$EDITOR` (`e`), and apply overrides directly inside the TUI via **`Shift+E`** (`E`) or **`e` → `Raw torrc Overrides`** (`sudo torjet` required to save edits).
 
 ---
 

@@ -10,6 +10,7 @@ use std::process::Command;
 use crate::config::{normalize_bridge_raw, BridgeEntry, TorjetConfig};
 use crate::paths::*;
 
+pub const SETTINGS_URL: &str = "https://bridges.torproject.org/moat/circumvention/settings";
 pub const DEFAULTS_URL: &str = "https://bridges.torproject.org/moat/circumvention/defaults";
 pub const BUILTIN_URL: &str = "https://bridges.torproject.org/moat/circumvention/builtin";
 
@@ -187,6 +188,137 @@ pub fn write_runtime_torrc(cfg: &TorjetConfig) -> Result<String> {
         let _ = fs::set_permissions(RUNTIME_TORRC_PATH, fs::Permissions::from_mode(0o644));
     }
     Ok(RUNTIME_TORRC_PATH.to_string())
+}
+
+pub const CUSTOM_TORRC_TEMPLATE: &str = "\
+# /etc/torjet/torrc.custom — ADVANCED USERS ONLY
+# Directives here are appended after Torjet's generated /run/torjet/torrc rules.
+# WARNING: Do NOT override TransPort, DNSPort, ControlPort, SocksPort, DataDirectory,
+# CookieAuthFile, User, RunAsDaemon, or set DisableNetwork 1 — doing so breaks routing or leaks!
+#
+# Power-user examples (uncomment only if you understand Tor internals):
+# NumEntryGuards 2
+# EnforcedDistinctSubnets 1
+# CircuitBuildTimeout 30
+# LearnCircuitBuildTimeout 0
+# EntryNodes {CH},{IS}
+# FascistFirewall 1
+# BandwidthRate 2 MB
+# BandwidthBurst 5 MB
+";
+
+/// Core directives owned by Torjet whose manual override risks broken routing or leaks.
+pub fn is_protected_torrc_key(key_lower: &str) -> bool {
+    matches!(
+        key_lower,
+        "transport"
+            | "transproxytype"
+            | "dnsport"
+            | "socksport"
+            | "controlport"
+            | "cookieauthentication"
+            | "cookieauthfile"
+            | "datadirectory"
+            | "user"
+            | "runasdaemon"
+            | "disablenetwork"
+            | "virtualaddrnetwork"
+            | "automaphostsonresolve"
+    )
+}
+
+/// Scans `/etc/torjet/torrc.custom` candidate text and flags directives that conflict
+/// with Torjet's managed kernel/sandbox configuration.
+pub fn check_custom_torrc_conflicts(custom: &str) -> Vec<String> {
+    let mut warnings = Vec::new();
+    for (idx, raw_line) in custom.lines().enumerate() {
+        let stripped = raw_line.split('#').next().unwrap_or("").trim();
+        if stripped.is_empty() {
+            continue;
+        }
+        let key = stripped.split_whitespace().next().unwrap_or("");
+        let lower = key.to_ascii_lowercase();
+        if is_protected_torrc_key(&lower) {
+            warnings.push(format!(
+                "Line {}: `{key}` overrides a core Torjet directive and may break transparent routing/DNS or cause leaks",
+                idx + 1
+            ));
+        } else if lower == "hiddenservicedir" || lower == "clienttransportplugin" {
+            warnings.push(format!(
+                "Line {}: `{key}` requires paths readable/executable by unprivileged user `{TOR_USER}`",
+                idx + 1
+            ));
+        }
+    }
+    warnings
+}
+
+pub fn read_custom_torrc() -> String {
+    fs::read_to_string(TORRC_CUSTOM_PATH).unwrap_or_default()
+}
+
+pub fn read_custom_torrc_or_template() -> String {
+    let raw = read_custom_torrc();
+    if raw.trim().is_empty() {
+        CUSTOM_TORRC_TEMPLATE.to_string()
+    } else {
+        raw
+    }
+}
+
+/// Validates a full candidate `torrc` (rendered from `cfg` + `custom_override`) using `tor --verify-config`.
+pub fn verify_rendered_torrc(cfg: &TorjetConfig, custom_override: Option<&str>) -> Result<()> {
+    let rendered = render_torrc(cfg, custom_override);
+    let verify_path = if unsafe { libc::geteuid() } == 0 {
+        fs::create_dir_all(RUN_DIR).ok();
+        std::path::PathBuf::from(RUN_DIR).join(format!(".verify-torrc-{}", std::process::id()))
+    } else {
+        std::env::temp_dir().join(format!("torjet-verify-torrc-{}", std::process::id()))
+    };
+    fs::write(&verify_path, &rendered)
+        .with_context(|| format!("writing verification torrc {}", verify_path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&verify_path, fs::Permissions::from_mode(0o644));
+    }
+    let path_str = verify_path.to_string_lossy().to_string();
+    let res = verify_torrc_file(&path_str);
+    let _ = fs::remove_file(&verify_path);
+    res
+}
+
+/// Verifies `content` alongside `cfg` via `tor --verify-config`, rejects protected directive
+/// conflicts unless `force_conflicts == true`, and atomically writes `/etc/torjet/torrc.custom`.
+pub fn validate_and_save_custom_torrc(
+    cfg: &TorjetConfig,
+    content: &str,
+    force_conflicts: bool,
+) -> Result<Vec<String>> {
+    let conflicts = check_custom_torrc_conflicts(content);
+    let has_hard_conflict = content.lines().any(|raw| {
+        let stripped = raw.split('#').next().unwrap_or("").trim();
+        let key = stripped.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
+        is_protected_torrc_key(&key)
+    });
+    if has_hard_conflict && !force_conflicts {
+        bail!(
+            "protected directive conflict:\n{}",
+            conflicts.join("\n")
+        );
+    }
+
+    let normalized = if content.trim().is_empty() {
+        String::new()
+    } else if content.ends_with('\n') {
+        content.to_string()
+    } else {
+        format!("{content}\n")
+    };
+
+    verify_rendered_torrc(cfg, Some(&normalized))?;
+    crate::config::write_atomic_etc_file(Path::new(TORRC_CUSTOM_PATH), &normalized)?;
+    Ok(conflicts)
 }
 
 /// Validates a torrc file using `tor --verify-config -f <path>` before starting/reloading Tor.
@@ -432,6 +564,14 @@ pub fn rotate_bridges_in_config(cfg: &mut TorjetConfig) -> Option<BridgeLine> {
     }
 }
 
+pub fn is_bridge_in_config(cfg: &TorjetConfig, raw: &str) -> bool {
+    let norm = normalize_bridge_raw(raw);
+    cfg.tor
+        .bridges
+        .iter()
+        .any(|b| normalize_bridge_raw(&b.raw) == norm)
+}
+
 pub fn apply_selected_bridges_to_config(
     cfg: &mut TorjetConfig,
     selected_lines: &[String],
@@ -503,41 +643,43 @@ impl FetchedBridge {
     }
 }
 
-fn curl_moat_url(url: &str, upstream_proxy: Option<&str>) -> Result<String> {
-    let direct_cmd = Command::new("curl")
-        .args(["-4", "-fsS", "--max-time", "8", url])
-        .output();
+fn run_curl_moat(
+    extra_args: &[&str],
+    url: &str,
+    post_json: Option<&str>,
+    timeout_secs: &str,
+) -> Option<String> {
+    let mut cmd = Command::new("curl");
+    cmd.args(["-4", "-fsS", "--max-time", timeout_secs]);
+    cmd.args(extra_args);
+    if let Some(body) = post_json {
+        cmd.args(["-H", "Content-Type: application/json", "-d", body]);
+    }
+    cmd.arg(url);
+    cmd.output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+}
 
-    if let Ok(out) = direct_cmd {
-        if out.status.success() {
-            return Ok(String::from_utf8_lossy(&out.stdout).to_string());
-        }
+fn curl_moat_request(
+    url: &str,
+    post_json: Option<&str>,
+    upstream_proxy: Option<&str>,
+) -> Result<String> {
+    if let Some(body) = run_curl_moat(&[], url, post_json, "8") {
+        return Ok(body);
     }
 
-    // Try local Tor SOCKS5 proxy
-    let socks_cmd = Command::new("curl")
-        .args([
-            "-4",
-            "-fsS",
-            "--socks5-hostname",
-            &format!("127.0.0.1:{SOCKS_PORT}"),
-            "--max-time",
-            "15",
-            url,
-        ])
-        .output();
-
-    if let Ok(out) = socks_cmd {
-        if out.status.success() {
-            return Ok(String::from_utf8_lossy(&out.stdout).to_string());
-        }
+    let socks_target = format!("127.0.0.1:{SOCKS_PORT}");
+    if let Some(body) = run_curl_moat(&["--socks5-hostname", &socks_target], url, post_json, "15") {
+        return Ok(body);
     }
 
-    // Try configured upstream proxy (e.g. Xray/sing-box/SSH) if present!
     if let Some(proxy) = upstream_proxy {
         let p = proxy.trim();
         if !p.is_empty() {
-            let proxy_flag = if p.starts_with("http://") || p.starts_with("https://") {
+            let (flag, val) = if p.starts_with("http://") || p.starts_with("https://") {
                 ("--proxy", p.to_string())
             } else {
                 (
@@ -547,13 +689,8 @@ fn curl_moat_url(url: &str, upstream_proxy: Option<&str>) -> Result<String> {
                         .to_string(),
                 )
             };
-            let up_cmd = Command::new("curl")
-                .args(["-4", "-fsS", proxy_flag.0, &proxy_flag.1, "--max-time", "12", url])
-                .output();
-            if let Ok(out) = up_cmd {
-                if out.status.success() {
-                    return Ok(String::from_utf8_lossy(&out.stdout).to_string());
-                }
+            if let Some(body) = run_curl_moat(&[flag, &val], url, post_json, "12") {
+                return Ok(body);
             }
         }
     }
@@ -561,33 +698,46 @@ fn curl_moat_url(url: &str, upstream_proxy: Option<&str>) -> Result<String> {
     bail!("failed to fetch {url} directly, via Tor SOCKS, or via upstream proxy")
 }
 
-/// Fetches bridges from Tor Project (`bridges.torproject.org` Moat defaults + builtin).
-/// Tries direct connection first, then Tor SOCKS5 (`127.0.0.1:9050`),
-/// and finally any configured upstream proxy.
+/// Fetches dynamic bridges (`bridgedb` via `/circumvention/settings`) plus
+/// `/defaults` and `/builtin` from `bridges.torproject.org`.
+/// Prioritizes dynamic `bridgedb` pools first, deduplicating only identical full lines
+/// so new bridges sharing an IP (different port/cert/fingerprint) are preserved.
 pub fn fetch_moat_defaults_with_proxy(upstream_proxy: Option<&str>) -> Result<Vec<FetchedBridge>> {
     let mut merged = Vec::new();
     let mut seen = HashSet::new();
     let mut any_ok = false;
 
-    if let Ok(body) = curl_moat_url(DEFAULTS_URL, upstream_proxy) {
-        if let Ok(items) = parse_moat_defaults_json(&body) {
-            any_ok = true;
-            for b in items {
-                if seen.insert(b.raw.clone()) {
-                    merged.push(b);
-                }
+    let mut push_items = |items: Vec<FetchedBridge>| {
+        any_ok = true;
+        for b in items {
+            if seen.insert(b.raw.clone()) {
+                merged.push(b);
+            }
+        }
+    };
+
+    // 1. Dynamic rdsys/bridgedb pools first (auto-geo, then fallback censored pools).
+    for payload in [
+        r#"{"transports":["obfs4","webtunnel","snowflake"]}"#,
+        r#"{"country":"ir","transports":["obfs4","webtunnel","snowflake"]}"#,
+        r#"{"country":"ru","transports":["obfs4","webtunnel","snowflake"]}"#,
+    ] {
+        if let Ok(body) = curl_moat_request(SETTINGS_URL, Some(payload), upstream_proxy) {
+            if let Ok(items) = parse_moat_defaults_json(&body) {
+                push_items(items);
             }
         }
     }
 
-    if let Ok(body) = curl_moat_url(BUILTIN_URL, upstream_proxy) {
+    // 2. Global circumvention defaults & builtin fallbacks.
+    if let Ok(body) = curl_moat_request(DEFAULTS_URL, None, upstream_proxy) {
+        if let Ok(items) = parse_moat_defaults_json(&body) {
+            push_items(items);
+        }
+    }
+    if let Ok(body) = curl_moat_request(BUILTIN_URL, None, upstream_proxy) {
         if let Ok(items) = parse_moat_builtin_json(&body) {
-            any_ok = true;
-            for b in items {
-                if seen.insert(b.raw.clone()) {
-                    merged.push(b);
-                }
-            }
+            push_items(items);
         }
     }
 
@@ -771,5 +921,46 @@ mod tests {
         assert_eq!(next.address, "2.2.2.2:443");
         assert!(!cfg.tor.bridges[0].enabled);
         assert!(cfg.tor.bridges[1].enabled);
+    }
+
+    #[test]
+    fn test_check_custom_torrc_conflicts_flags_protected_directives() {
+        let safe = "# NumEntryGuards 1\nNumEntryGuards 2\nBandwidthRate 5 MB\n";
+        assert!(check_custom_torrc_conflicts(safe).is_empty());
+
+        let risky = "NumEntryGuards 2\nTransPort 0\nDisableNetwork 1\nHiddenServiceDir /tmp/hs\n";
+        let warns = check_custom_torrc_conflicts(risky);
+        assert_eq!(warns.len(), 3);
+        assert!(warns[0].contains("TransPort"));
+        assert!(warns[1].contains("DisableNetwork"));
+        assert!(warns[2].contains("HiddenServiceDir"));
+    }
+
+    #[test]
+    fn test_custom_torrc_template_contains_advanced_warning() {
+        assert!(CUSTOM_TORRC_TEMPLATE.contains("ADVANCED USERS ONLY"));
+    }
+
+    #[test]
+    fn test_apply_selected_bridges_appends_and_allows_same_ip_with_new_params() {
+        let mut cfg = TorjetConfig::default();
+        cfg.tor.bridges.push(BridgeEntry {
+            raw: "Bridge obfs4 5.39.108.29:443 AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA cert=old iat-mode=0".into(),
+            enabled: true,
+            label: "user".into(),
+        });
+        let fetched = vec![
+            // Same IP, different port/fingerprint/cert -> MUST be added cleanly!
+            "obfs4 5.39.108.29:8443 BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB cert=new iat-mode=0".into(),
+            // Brand new bridge -> added cleanly!
+            "obfs4 212.8.251.45:50703 CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC cert=xyz iat-mode=0".into(),
+            // Exact duplicate -> skipped cleanly!
+            "obfs4 5.39.108.29:443 AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA cert=old iat-mode=0".into(),
+        ];
+        let added = apply_selected_bridges_to_config(&mut cfg, &fetched, false);
+        assert_eq!(added, 2);
+        assert_eq!(cfg.tor.bridges.len(), 3);
+        assert!(is_bridge_in_config(&cfg, &fetched[0]));
+        assert!(is_bridge_in_config(&cfg, &fetched[1]));
     }
 }
